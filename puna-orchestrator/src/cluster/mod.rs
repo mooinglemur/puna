@@ -117,6 +117,11 @@ pub struct RoomSpec {
     /// largest single download scales with the number of games. `None` sizes as before, which is
     /// what those rooms already do.
     pub datapackage_bytes: Option<i64>,
+    /// Every location in the generation, which sizes the tracker-render term of the memory limit.
+    ///
+    /// **A resource input only.** It reaches no argument and is not in the spec hash, so unlike
+    /// every other field here it cannot cause a recreate. See `spec::room::tracker_render_bytes`.
+    pub locations: i64,
     pub save_interval_secs: i32,
     pub use_embedded_options: bool,
 }

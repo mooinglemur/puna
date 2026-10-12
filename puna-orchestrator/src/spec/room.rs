@@ -71,6 +71,18 @@ pub struct Draft {
     /// The seed's data package on the wire, or `None` for a generation ingested before the column
     /// existed. See [`outbound_budget_mib`]: this is the term slot count cannot predict.
     pub datapackage_bytes: Option<i64>,
+    /// Every location in the generation, which is what a tracker render costs money for.
+    ///
+    /// **Deliberately absent from [`Draft::canonical`]**, like every other resource figure. It
+    /// reaches the pod as a Deployment resource limit and never as an argument, so hashing it would
+    /// move every room's fingerprint without moving any room's command line: the exact hazard the
+    /// note on `outbound_budget_mib` describes, and `the_canonical_form_ignores_the_location_count`
+    /// is what holds it.
+    ///
+    /// See [`tracker_render_bytes`]. Scaled by locations rather than by slots because the document
+    /// is built from checks and items, and the two do not track each other: the room that found
+    /// this had about 650 locations per slot, so a per-slot term gave it almost nothing.
+    pub locations: i64,
     pub save_interval_secs: i32,
     pub use_embedded_options: bool,
 }
@@ -92,6 +104,7 @@ impl Draft {
             wants_filtered: self.wants_filtered,
             slot_count: self.slot_count,
             datapackage_bytes: self.datapackage_bytes,
+            locations: self.locations,
             save_interval_secs: self.save_interval_secs,
             use_embedded_options: self.use_embedded_options,
         }
@@ -604,10 +617,71 @@ pub fn cpu_request_millicores(slot_count: i32) -> i64 {
 /// It does double-count by about 576 KiB against the base measurements above, which were taken on
 /// rooms running two shards of 4096, inside the noise of a fit whose per-slot term is drawn from
 /// the worst observation, and in the safe direction.
-pub fn memory_limit_bytes(slot_count: i32, datapackage_bytes: Option<i64>) -> i64 {
+pub fn memory_limit_bytes(slot_count: i32, datapackage_bytes: Option<i64>, locations: i64) -> i64 {
     outbound_budget_bytes(slot_count, datapackage_bytes)
         + shard_queue_bytes(slot_count)
         + non_queue_bytes(slot_count) * 3 / 2
+        + tracker_render_bytes(locations)
+}
+
+/// What one `/api/tracker` render costs the room, in bytes, scaled by the generation's locations.
+///
+/// ## Why there is a term at all
+///
+/// A 204-slot room with 133,249 locations was OOM-killed five times in two days on a 441.6 MiB
+/// limit the other three terms had agreed on. The room idles at 235-280 MiB, which they cover;
+/// what they did not cover is that building the tracker document is itself a large, brief
+/// allocation, and nothing in a formula keyed on slots and package size has a term for it.
+///
+/// **It scales with locations, not slots.** The document is built from checks done and items
+/// received, and that room carried about 650 locations per slot, so the per-slot terms gave it
+/// almost nothing for a document that was large. At completion the document stops growing, so a
+/// location count is a ceiling rather than a point on a curve.
+///
+/// ## The constant, which is measured rather than derived
+///
+/// 64 bytes per location, which for that room is 8.1 MiB.
+///
+/// **This is the second sizing and the first was about 25x too large.** The first was derived from
+/// the room's own RSS: roughly 100 MiB per render at 121k checks, or 1.7 KiB per location once
+/// doubled to cover two renders stacking, which would have been ~220 MiB here. That derivation
+/// described a bug rather than a cost. pahoa then changed two things: the document is serialized
+/// straight from the room snapshot instead of being assembled into a `serde_json::Value` tree
+/// first, and a render gate means any number of requests arriving on an expired cache produce one
+/// render rather than several. Measured on a snapshot of that room's shape afterwards:
+///
+/// | Concurrent renders | Before    | After   |
+/// | ------------------ | --------- | ------- |
+/// | 1                  | 117.1 MiB | 4.2 MiB |
+/// | 2                  | 175.5 MiB | 7.6 MiB |
+/// | 4                  | 409.0 MiB | 7.8 MiB |
+///
+/// So the render now costs about what the response weighs, because the buffer is all that is held:
+/// 4.2 MiB, or 33 bytes per location. 64 is roughly double that, which is a fair margin on a term
+/// this small.
+///
+/// **Sized for ONE render, not two.** Covering two was the right call against the old behavior and
+/// is now only margin: the gate makes concurrency irrelevant to the peak, which is what the flat
+/// 2x and 4x columns above say. Those numbers also settle what the first sizing could not: the
+/// stacking was concurrent renders rather than an allocator holding freed pages, because four of
+/// them cost four times one, linearly.
+///
+/// ## It is not in the request, and it is not in the hash
+///
+/// Not in [`memory_request_bytes`]: the spikes are brief, so requesting for them would reserve on
+/// every node for something that is transient, and the limit is where a ceiling belongs.
+///
+/// Not in [`Draft::canonical`] either, which has a consequence worth stating plainly because it is
+/// the opposite of reassuring: **a change to this formula moves no room's spec hash, so no running
+/// room is reported as drifted and none is redeployed for it.** A room keeps the limit it started
+/// with until it next starts for some other reason. In practice this lands with the image pin that
+/// carries the pahoa fix, because `image` IS in the canonical form; on its own it would reach the
+/// fleet silently and slowly.
+fn tracker_render_bytes(locations: i64) -> i64 {
+    /// Bytes of peak allocation per location in the generation, while a tracker document is built.
+    const BYTES_PER_LOCATION: i64 = 64;
+
+    locations.max(0) * BYTES_PER_LOCATION
 }
 
 #[cfg(test)]
@@ -622,6 +696,9 @@ mod tests {
             wants_filtered: true,
             slot_count: 96,
             datapackage_bytes: None,
+            // Zero, so every pinned figure in this module stays the three terms it was fitted
+            // against. The tracker-render term is asserted by the tests that state a count.
+            locations: 0,
             save_interval_secs: 30,
             use_embedded_options: true,
         }
@@ -670,6 +747,9 @@ mod tests {
             wants_filtered: true,
             slot_count: 4,
             datapackage_bytes: None,
+            // Zero, so every pinned figure in this module stays the three terms it was fitted
+            // against. The tracker-render term is asserted by the tests that state a count.
+            locations: 0,
             save_interval_secs: 30,
             use_embedded_options: true,
         };
@@ -1038,8 +1118,8 @@ mod tests {
 
         // And the container is sized against the same number, not against the old one.
         assert!(
-            memory_limit_bytes(SLOTS, Some(PACKAGE))
-                > memory_limit_bytes(SLOTS, None) + package_term / 2,
+            memory_limit_bytes(SLOTS, Some(PACKAGE), 0)
+                > memory_limit_bytes(SLOTS, None, 0) + package_term / 2,
             "the limit does not follow the budget the room was given"
         );
     }
@@ -1065,6 +1145,7 @@ mod tests {
                 wants_filtered: true,
                 slot_count: slots,
                 datapackage_bytes: None,
+                locations: 0,
                 save_interval_secs: 30,
                 use_embedded_options: true,
             };
@@ -1183,7 +1264,7 @@ mod tests {
         // worst case the bounds allow: 32 x 65,536 x 72 = 144 MiB.
         for slots in [1, 200, 2000, 6000] {
             assert!(
-                shard_queue_bytes(slots) * 20 < memory_limit_bytes(slots, None),
+                shard_queue_bytes(slots) * 20 < memory_limit_bytes(slots, None, 0),
                 "{slots} slots: {} MiB of envelopes is no longer a small term",
                 shard_queue_bytes(slots) / MIB
             );
@@ -1227,6 +1308,7 @@ mod tests {
                 wants_filtered: true,
                 slot_count: slots,
                 datapackage_bytes: None,
+                locations: 0,
                 save_interval_secs: 30,
                 use_embedded_options: true,
             };
@@ -1257,7 +1339,7 @@ mod tests {
     fn the_limit_leaves_headroom_over_the_request() {
         for slots in [1, 96, 2000] {
             let request = memory_request_bytes(slots, None);
-            let limit = memory_limit_bytes(slots, None);
+            let limit = memory_limit_bytes(slots, None, 0);
             assert!(
                 limit > request,
                 "{slots} slots: {limit} must exceed {request}"
@@ -1267,6 +1349,104 @@ mod tests {
                 "the request has to reserve the room's ordinary footprint"
             );
         }
+    }
+
+    /// **A location-heavy room gets room to render its own tracker, which is what killed one.**
+    ///
+    /// The room that found this: 204 slots, 133,249 locations, OOM-killed five times in two days on
+    /// a 441.6 MiB limit. The three original terms are keyed on slots and package size, and that
+    /// room carried about 650 locations per slot, so they gave it almost nothing for a document
+    /// that was large.
+    ///
+    /// Asserted as *the limit grows with locations at fixed slots*, plus the real room's own
+    /// numbers, rather than as a figure for the constant. The constant is a margin over a
+    /// measurement and is expected to be refitted; what must not change silently is that the term
+    /// exists and scales the way the evidence said.
+    #[test]
+    fn the_limit_covers_a_tracker_render_for_a_location_heavy_room() {
+        const SLOTS: i32 = 204;
+        const LOCATIONS: i64 = 133_249;
+        /// What pahoa measured one render of this room's document to cost, post-fix.
+        const MEASURED_RENDER: i64 = 4_404_019; // 4.2 MiB
+
+        let without = memory_limit_bytes(SLOTS, None, 0);
+        let with = memory_limit_bytes(SLOTS, None, LOCATIONS);
+
+        assert!(
+            with > without,
+            "a room's locations do not reach its memory limit, so the term is not wired up"
+        );
+        assert!(
+            with - without >= MEASURED_RENDER,
+            "{SLOTS} slots and {LOCATIONS} locations get {} bytes for a render that measured \
+             {MEASURED_RENDER}",
+            with - without
+        );
+
+        // **Scales with locations at a FIXED slot count**, which is the whole correction: a term
+        // that moved with slots would have given this room the same nothing the other three did.
+        let doubled = memory_limit_bytes(SLOTS, None, LOCATIONS * 2);
+        assert!(
+            doubled - with >= with - without,
+            "the term does not scale with locations"
+        );
+
+        // And it is not flat: two rooms of one size with different seeds get different limits.
+        assert_ne!(
+            memory_limit_bytes(SLOTS, None, 1_000),
+            memory_limit_bytes(SLOTS, None, 100_000),
+        );
+
+        // A generation with no locations recorded adds nothing, so every room whose figures were
+        // fitted before this existed is sized exactly as it was. Negative is defended too: the
+        // column is `BIGINT` and a limit below the other three terms would be a scheduling puzzle
+        // rather than an error anybody could read.
+        assert_eq!(memory_limit_bytes(SLOTS, None, 0), without);
+        assert_eq!(memory_limit_bytes(SLOTS, None, -5), without);
+    }
+
+    /// **The location count must not reach the spec hash**, or a formula change drifts the fleet.
+    ///
+    /// It is a Deployment resource and reaches no argument, so hashing it would move every room's
+    /// fingerprint without moving any room's command line: every room reading as drifted on
+    /// `/admin/rooms` for a change to the fingerprint rather than to the thing fingerprinted. That
+    /// is the hazard the note on `outbound_budget_mib` raises, and this is the second field it
+    /// applies to.
+    ///
+    /// The consequence runs the other way too and is worth knowing rather than discovering: a
+    /// change to [`tracker_render_bytes`] moves no hash, so **no running room is reported as
+    /// drifted and none is redeployed for it.** It lands with the image pin that carries the
+    /// matching pahoa fix, because `image` IS hashed. On its own it would reach the fleet one
+    /// restart at a time, silently.
+    #[test]
+    fn the_canonical_form_ignores_the_location_count() {
+        let env = env(&[("PAHOA_ADMIN_TOKEN", "token")]);
+        let base = Draft {
+            locations: 0,
+            ..draft()
+        };
+        let heavy = Draft {
+            locations: 133_249,
+            ..draft()
+        };
+
+        assert_eq!(
+            base.canonical(SlotAuth::None, &env),
+            heavy.canonical(SlotAuth::None, &env),
+            "the location count reached the canonical form, so changing the memory formula would \
+             report every room in the fleet as drifted"
+        );
+        assert_eq!(
+            hash(&base, SlotAuth::None, &env),
+            hash(&heavy, SlotAuth::None, &env)
+        );
+
+        // ...while the limit itself does differ, so this is a deliberate exclusion rather than the
+        // field being unused.
+        assert_ne!(
+            memory_limit_bytes(base.slot_count, base.datapackage_bytes, base.locations),
+            memory_limit_bytes(heavy.slot_count, heavy.datapackage_bytes, heavy.locations),
+        );
     }
 
     /// **A room must be able to reach its own outbound cap before the kernel reaches the room.**
@@ -1280,7 +1460,7 @@ mod tests {
     fn the_limit_lets_a_room_reach_its_own_outbound_cap() {
         for slots in [0, 1, 4, 96, 200, 227, 228, 1000, 2000, 5000] {
             let budget = outbound_budget_bytes(slots, None);
-            let limit = memory_limit_bytes(slots, None);
+            let limit = memory_limit_bytes(slots, None, 0);
             let base = non_queue_bytes(slots);
             assert!(
                 limit - budget >= base,
@@ -1354,7 +1534,7 @@ mod tests {
     fn no_room_requests_more_than_its_limit() {
         for slots in [0, 1, 4, 96, 200, 500, 2000, 6000] {
             assert!(
-                memory_request_bytes(slots, None) <= memory_limit_bytes(slots, None),
+                memory_request_bytes(slots, None) <= memory_limit_bytes(slots, None, 0),
                 "{slots} slots reserves more memory than it may use"
             );
         }
@@ -1382,7 +1562,7 @@ mod tests {
             BASE_96 + 589_824 + 67_108_864 / 4
         );
         assert_eq!(
-            memory_limit_bytes(96, None),
+            memory_limit_bytes(96, None, 0),
             67_108_864 + 589_824 + BASE_96 * 3 / 2
         );
 
@@ -1395,16 +1575,16 @@ mod tests {
             BASE_2000 + 27_648_000 + 590_348_288 / 4
         );
         assert_eq!(
-            memory_limit_bytes(2000, None),
+            memory_limit_bytes(2000, None, 0),
             590_348_288 + 27_648_000 + BASE_2000 * 3 / 2
         );
 
         // The totals, as flat numbers, because the expressions above would follow the constants if
         // somebody changed one: these are what a reviewer compares against a manifest.
         assert_eq!(memory_request_bytes(96, None), 213_450_752);
-        assert_eq!(memory_limit_bytes(96, None), 361_824_256);
+        assert_eq!(memory_limit_bytes(96, None, 0), 361_824_256);
         assert_eq!(memory_request_bytes(2000, None), 932_831_232);
-        assert_eq!(memory_limit_bytes(2000, None), 1_754_390_528);
+        assert_eq!(memory_limit_bytes(2000, None, 0), 1_754_390_528);
     }
 
     /// The sizing is held to what the cluster actually measured, so tightening it later means
@@ -1420,7 +1600,7 @@ mod tests {
         const MIB: i64 = 1024 * 1024;
         for (slots, measured_mib) in [(1, 50), (4, 70), (200, 74), (2000, 494)] {
             let measured = measured_mib * MIB;
-            let headroom = memory_limit_bytes(slots, None) - outbound_budget_bytes(slots, None);
+            let headroom = memory_limit_bytes(slots, None, 0) - outbound_budget_bytes(slots, None);
             assert!(
                 headroom >= measured * 5 / 4,
                 "{slots} slots: {} MiB of non-queue headroom against {measured_mib} MiB measured \
@@ -1431,7 +1611,7 @@ mod tests {
 
         // The exact limit three rooms were killed at, which must now be unreachable.
         assert!(
-            memory_limit_bytes(2000, None) > 1099 * MIB,
+            memory_limit_bytes(2000, None, 0) > 1099 * MIB,
             "the 2000-slot limit is back at the value that OOM-killed three times"
         );
     }

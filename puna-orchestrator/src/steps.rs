@@ -201,6 +201,9 @@ struct StartInputs {
     /// The seed's data package on the wire; `None` for a generation ingested before the column.
     /// Sizes the outbound budget alongside the slot count, which alone was blind to it.
     datapackage_bytes: Option<i64>,
+    /// `generations.locations`: what a tracker render costs, which neither term above can predict.
+    /// See `spec::room::tracker_render_bytes`.
+    locations: i64,
 }
 
 async fn start(ctx: &Context<'_>, action: &Action) -> anyhow::Result<Outcome> {
@@ -652,6 +655,7 @@ pub(crate) async fn render_spec(
         wants_filtered: room.wants_filtered,
         slot_count: inputs.slot_count,
         datapackage_bytes: inputs.datapackage_bytes,
+        locations: inputs.locations,
         save_interval_secs: inputs.save_interval_secs,
         use_embedded_options: inputs.use_embedded_options,
     }
@@ -696,11 +700,13 @@ async fn start_inputs(
         slot_count: i32,
         #[diesel(sql_type = Nullable<BigInt>)]
         datapackage_bytes: Option<i64>,
+        #[diesel(sql_type = BigInt)]
+        locations: i64,
     }
 
     let rows: Vec<Row> = diesel::sql_query(
         "SELECT r.save_interval_secs, r.use_embedded_options, g.slots AS slot_count,
-                g.datapackage_bytes
+                g.datapackage_bytes, g.locations
            FROM rooms r JOIN generations g ON g.id = r.generation_id
           WHERE r.id = $1",
     )
@@ -715,6 +721,7 @@ async fn start_inputs(
             use_embedded_options: row.use_embedded_options,
             slot_count: row.slot_count,
             datapackage_bytes: row.datapackage_bytes,
+            locations: row.locations,
         })
         .ok_or(diesel::result::Error::NotFound)
 }

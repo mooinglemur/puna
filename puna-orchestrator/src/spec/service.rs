@@ -239,6 +239,7 @@ mod tests {
                 wants_filtered: true,
                 slot_count: 4,
                 datapackage_bytes: None,
+                locations: 0,
                 save_interval_secs: 30,
                 use_embedded_options: true,
             },

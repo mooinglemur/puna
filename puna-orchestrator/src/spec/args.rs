@@ -337,6 +337,8 @@ mod tests {
             wants_filtered: true,
             slot_count: 96,
             datapackage_bytes: None,
+            // Reaches no argument, so this file has nothing to say about it.
+            locations: 0,
             save_interval_secs: 30,
             use_embedded_options: true,
         }

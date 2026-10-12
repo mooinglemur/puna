@@ -300,6 +300,7 @@ fn resources(spec: &RoomSpec) -> ResourceRequirements {
                 quantity_bytes(crate::spec::room::memory_limit_bytes(
                     spec.slot_count,
                     spec.datapackage_bytes,
+                    spec.locations,
                 )),
             ),
         ])),
@@ -351,6 +352,9 @@ mod tests {
             wants_filtered: true,
             slot_count: 96,
             datapackage_bytes: None,
+            // Zero, so the pinned resource figures below are the three original terms and the
+            // tracker-render term is visible only in the test that states a location count.
+            locations: 0,
             save_interval_secs: 30,
             use_embedded_options: true,
         }
@@ -595,7 +599,8 @@ mod tests {
             limits["memory"],
             quantity_bytes(crate::spec::room::memory_limit_bytes(
                 spec.slot_count,
-                spec.datapackage_bytes
+                spec.datapackage_bytes,
+                spec.locations
             ))
         );
         // A 96-slot room sits on pahoa's 64 MiB budget floor, so its request is the base
