@@ -240,7 +240,9 @@ schema-drift:
     # the image's /usr/local/cargo/bin and is not on PATH. Without this, diesel installs fine and
     # then the next line is `diesel: command not found`.
     - export PATH="$CARGO_HOME/bin:$PATH"
-    - cargo install diesel_cli --no-default-features --features postgres --locked
+    # Pinned to the series of the `diesel` crate in Cargo.lock: 2.4 generates a different file from the
+    # same database. Move the two together, and regenerate schema.rs in the same commit.
+    - cargo install diesel_cli --version 2.3.14 --no-default-features --features postgres --locked
     # Capture the COMMITTED schema before diesel can touch the working tree.
     #
     # This ordering is the whole check. `diesel migration run` REGENERATES
