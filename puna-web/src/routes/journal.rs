@@ -64,6 +64,7 @@ use rocket::{FromForm, Request, Response, Route, State, get, http::Header, post,
 use rocket_ws as ws;
 
 use puna_core::artifact::names;
+use puna_core::ids::CommandId;
 use puna_core::model::command::{self, CommandRow};
 use puna_core::model::member::RoomRole;
 use puna_core::model::names::slot_locations;
@@ -80,7 +81,7 @@ use crate::tpl::TplContext;
 use crate::{DataDir, Pool};
 
 pub fn routes() -> Vec<Route> {
-    routes![page, download, feed, chat, slot_names]
+    routes![page, download, feed, chat, chat_status, slot_names]
 }
 
 /// How often a follower looks for new records.
@@ -451,6 +452,13 @@ fn said(ok: bool, pending: bool, lines: Vec<String>) -> Json<serde_json::Value> 
     Json(serde_json::json!({ "ok": ok, "pending": pending, "lines": lines }))
 }
 
+/// The answer to a line that has not finished, and where to ask again.
+fn unfinished(id: CommandId) -> Json<serde_json::Value> {
+    let mut answer = said(false, true, Vec::new());
+    answer.0["id"] = id.to_string().into();
+    answer
+}
+
 /// What the sender is told about a finished line.
 ///
 /// Only the room's own words and the dispatcher's "not running" are repeated. A transport error
@@ -472,7 +480,7 @@ fn chat_answer(row: &CommandRow) -> Json<serde_json::Value> {
             said(ok, false, lines)
         }
         "rejected" => said(false, false, row.error.clone().into_iter().collect()),
-        _ => said(
+        _ if room_refused(row.error.as_deref().unwrap_or_default()) => said(
             false,
             false,
             vec![
@@ -481,7 +489,27 @@ fn chat_answer(row: &CommandRow) -> Json<serde_json::Value> {
                     .to_string(),
             ],
         ),
+        // The connection failed, or the process holding it went away. Either can happen after the
+        // room acted, so this must not read as "not sent" and invite a second `!hint`.
+        _ => {
+            let mut answer = said(
+                false,
+                false,
+                vec![
+                    "The connection to the room was lost, so that may or may not have been sent. \
+                     Check the feed before trying again."
+                        .to_string(),
+                ],
+            );
+            answer.0["uncertain"] = true.into();
+            answer
+        }
     }
+}
+
+/// Whether a failure is the room's own refusal, and so certainly nothing happened.
+fn room_refused(error: &str) -> bool {
+    error.starts_with("the room answered 4") || error.starts_with("the room is rate limiting")
 }
 
 /// Say something as one of your slots.
@@ -528,9 +556,52 @@ async fn chat(
     Ok(
         match commands::wait_for(pool, waiters.inner(), queued).await {
             Some(row) => chat_answer(&row),
-            None => said(false, true, Vec::new()),
+            None => unfinished(queued),
         },
     )
+}
+
+/// What became of a line that had not finished when it was sent.
+///
+/// Waits as long as sending does, so the page asks again a few times rather than a few hundred. For
+/// its sender alone: the row may hold replies meant for nobody else.
+#[get("/journal/<id>/chat/<line>")]
+async fn chat_status(
+    id: JournalParam,
+    line: &str,
+    session: LoggedInSession,
+    pool: &State<Pool>,
+    waiters: &State<std::sync::Arc<Waiters>>,
+    tag: &crate::http_metrics::RoomTag,
+) -> Result<Json<serde_json::Value>> {
+    let unknown = || not_found("no such line");
+    let line: CommandId = line.parse().map_err(|_| unknown())?;
+
+    let mut conn = pool.get().await?;
+    let (room, _) = readable(&mut conn, session.session(), id, tag).await?;
+    command::expire_chat(&mut conn).await?;
+    let row = command::get(&mut conn, line).await?.ok_or_else(unknown)?;
+    if !is_line_of(&row, room.id, session.user_id()) {
+        return Err(unknown());
+    }
+    drop(conn);
+
+    if row.is_finished() {
+        return Ok(chat_answer(&row));
+    }
+    Ok(
+        match commands::wait_for(pool, waiters.inner(), line).await {
+            Some(row) => chat_answer(&row),
+            None => unfinished(line),
+        },
+    )
+}
+
+/// Whether a queue row is a chat line this person sent this room.
+fn is_line_of(row: &CommandRow, room: puna_core::ids::RoomId, user: i64) -> bool {
+    row.room_id == room
+        && row.requested_by == user
+        && matches!(row.command, command::RoomCommand::Chat { .. })
 }
 
 /// What a slot could be hinting at: its game's items, or its own world's locations.
@@ -1374,6 +1445,33 @@ mod tests {
         ));
         assert!(!failed.0.to_string().contains("mw-abc"));
         assert_eq!(failed.0["ok"], false);
+        assert_eq!(failed.0["uncertain"], true);
+
+        // Read off the errors themselves: a reworded one would turn a certain "no" into a maybe.
+        use puna_core::room::RoomError;
+        for (error, certain) in [
+            (RoomError::Status { status: 400 }, true),
+            (
+                RoomError::Refused {
+                    status: 400,
+                    detail: "unknown command".into(),
+                },
+                true,
+            ),
+            (RoomError::RateLimited { retry_after: None }, true),
+            (RoomError::Status { status: 503 }, false),
+        ] {
+            let answer = chat_answer(&row("failed", None, Some(&error.to_string())));
+            assert_eq!(answer.0.get("uncertain").is_none(), certain, "{error}");
+        }
+
+        // Only the sender's own line, in this room, and never a staff command.
+        let mut mine = row("pending", None, None);
+        assert!(is_line_of(&mine, mine.room_id, 100));
+        assert!(!is_line_of(&mine, mine.room_id, 101));
+        assert!(!is_line_of(&mine, puna_core::ids::RoomId::new(), 100));
+        mine.command = command::RoomCommand::Status;
+        assert!(!is_line_of(&mine, mine.room_id, 100));
 
         let rejected = chat_answer(&row("rejected", None, Some("this room is not running")));
         assert_eq!(rejected.0["lines"][0], "this room is not running");

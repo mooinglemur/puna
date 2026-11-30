@@ -1167,6 +1167,12 @@ pub const MAX_CHAT_CHARS: usize = 500;
 pub const CHAT_BURST: i64 = 5;
 pub const CHAT_WINDOW_SECS: f64 = 10.0;
 
+/// How long a chat line may wait to be claimed before it is dropped instead.
+///
+/// Staff commands wait out an orchestrator restart on purpose. A player's line must not: a
+/// `!release` typed during an outage and given up on would fire whenever the outage ended.
+pub const CHAT_EXPIRES_SECS: f64 = 30.0;
+
 /// A chat line fit to queue, trimmed, or the sentence saying why not.
 pub fn chat_line(raw: &str) -> Result<String, &'static str> {
     let text = raw.trim();
@@ -1194,7 +1200,50 @@ pub fn chat_line(raw: &str) -> Result<String, &'static str> {
     Ok(text.to_string())
 }
 
+/// Reject chat lines that have waited past [`CHAT_EXPIRES_SECS`], and wake whoever is asking.
+///
+/// Run by [`claim`], so a stale line can never be claimed, and by the web tier while a sender waits,
+/// so they get a definite "not sent" even with no orchestrator running. Conditional on `pending`, so
+/// the two cannot disagree with a claim that got there first.
+pub async fn expire_chat(conn: &mut AsyncPgConnection) -> Result<usize, diesel::result::Error> {
+    let expired: Vec<RawRow> = diesel::sql_query(format!(
+        "UPDATE room_commands
+            SET state = 'rejected',
+                error = 'The room could not be reached in time, so that was not sent.',
+                finished_at = now()
+          WHERE state = 'pending'
+            AND command->>'command' = 'chat'
+            AND requested_at < now() - make_interval(secs => $1)
+        RETURNING {COLUMNS}"
+    ))
+    .bind::<diesel::sql_types::Double, _>(CHAT_EXPIRES_SECS)
+    .load(conn)
+    .await?;
+
+    announce_done(conn, &expired).await?;
+    Ok(expired.len())
+}
+
+/// Wake the waiter of each row. Individually: a waiter is keyed by command id, and there is no
+/// "everything changed" notification it could act on.
+async fn announce_done(
+    conn: &mut AsyncPgConnection,
+    rows: &[RawRow],
+) -> Result<(), diesel::result::Error> {
+    for row in rows {
+        diesel::sql_query("SELECT pg_notify($1, $2)")
+            .bind::<Text, _>(DONE_CHANNEL)
+            .bind::<Text, _>(row.id.to_string())
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Queue one chat line, unless this person is sending too quickly. `None` is that refusal.
+///
+/// A line still waiting counts whatever its age, so lines cannot pile up behind a queue nobody is
+/// draining and all arrive at once.
 ///
 /// The user row is locked across the count and the insert, so requests sent at once cannot all be
 /// counted before any of them has landed.
@@ -1211,6 +1260,8 @@ pub async fn enqueue_chat(
         recent: i64,
     }
 
+    expire_chat(conn).await?;
+
     conn.transaction::<_, diesel::result::Error, _>(|conn| {
         async move {
             diesel::sql_query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
@@ -1222,7 +1273,8 @@ pub async fn enqueue_chat(
                 "SELECT count(*) AS recent FROM room_commands
                   WHERE room_id = $1 AND requested_by = $2
                     AND command->>'command' = 'chat'
-                    AND requested_at > clock_timestamp() - make_interval(secs => $3)",
+                    AND (state = 'pending'
+                         OR requested_at > clock_timestamp() - make_interval(secs => $3))",
             )
             .bind::<SqlUuid, _>(room)
             .bind::<BigInt, _>(user)
@@ -1254,6 +1306,8 @@ pub async fn enqueue_chat(
 pub async fn claim(
     conn: &mut AsyncPgConnection,
 ) -> Result<Option<CommandRow>, diesel::result::Error> {
+    expire_chat(conn).await?;
+
     let rows: Vec<RawRow> = diesel::sql_query(format!(
         "UPDATE room_commands SET state = 'running', started_at = now()
           WHERE id = (
@@ -1510,15 +1564,6 @@ pub async fn fail_stale(
     .load(conn)
     .await?;
 
-    // Woken individually: a waiter is keyed by command id, and there is no "everything changed"
-    // notification it could act on.
-    for row in &ids {
-        diesel::sql_query("SELECT pg_notify($1, $2)")
-            .bind::<Text, _>(DONE_CHANNEL)
-            .bind::<Text, _>(row.id.to_string())
-            .execute(&mut *conn)
-            .await?;
-    }
-
+    announce_done(conn, &ids).await?;
     Ok(ids.len())
 }

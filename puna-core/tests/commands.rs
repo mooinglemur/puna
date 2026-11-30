@@ -78,6 +78,108 @@ async fn a_chat_line_queues_without_a_role_and_is_rate_limited() {
     .await;
 }
 
+/// Age every waiting command, as an orchestrator that is down does.
+async fn age_the_queue(conn: &mut diesel_async::AsyncPgConnection, seconds: i32) {
+    use diesel_async::RunQueryDsl;
+    diesel::sql_query(
+        "UPDATE room_commands SET requested_at = requested_at - make_interval(secs => $1)
+          WHERE state = 'pending'",
+    )
+    .bind::<diesel::sql_types::Double, _>(f64::from(seconds))
+    .execute(conn)
+    .await
+    .expect("age");
+}
+
+/// A line nobody claimed in time is dropped rather than run late, and a staff command is not.
+#[tokio::test]
+async fn a_chat_line_left_waiting_is_rejected_instead_of_run_late() {
+    with_db(|pool| async move {
+        let mut conn = pool.get().await.expect("connection");
+        let room = a_room(&mut conn).await;
+
+        let line = command::enqueue_chat(&mut conn, room, TROY, 3, "!release".into())
+            .await
+            .expect("enqueue")
+            .expect("queued");
+        let staff = command::enqueue(
+            &mut conn,
+            room,
+            TROY,
+            RoomRole::Helper,
+            &RoomCommand::Status,
+        )
+        .await
+        .expect("enqueue");
+
+        // Inside the window nothing is dropped.
+        age_the_queue(&mut conn, 20).await;
+        assert_eq!(command::expire_chat(&mut conn).await.expect("expire"), 0);
+
+        age_the_queue(&mut conn, 20).await;
+        let claimed = command::claim(&mut conn).await.expect("claim");
+        assert_eq!(
+            claimed.map(|row| row.id),
+            Some(staff),
+            "a staff command waits"
+        );
+
+        let dropped = command::get(&mut conn, line).await.expect("get").unwrap();
+        assert_eq!(dropped.state, "rejected");
+        assert!(dropped.error.expect("a reason").contains("not sent"));
+        assert!(command::claim(&mut conn).await.expect("claim").is_none());
+
+        // One already claimed is somebody's, however old: the room may have run it.
+        let line = command::enqueue_chat(&mut conn, room, TROY, 3, "hi".into())
+            .await
+            .expect("enqueue")
+            .expect("queued");
+        command::claim(&mut conn).await.expect("claim");
+        age_the_queue(&mut conn, 600).await;
+        assert_eq!(command::expire_chat(&mut conn).await.expect("expire"), 0);
+        assert_eq!(
+            command::get(&mut conn, line)
+                .await
+                .expect("get")
+                .unwrap()
+                .state,
+            "running"
+        );
+    })
+    .await;
+}
+
+/// Waiting lines count toward the limit past its window, and stop counting once they expire.
+#[tokio::test]
+async fn lines_cannot_pile_up_behind_a_queue_nobody_drains() {
+    with_db(|pool| async move {
+        let mut conn = pool.get().await.expect("connection");
+        let room = a_room(&mut conn).await;
+
+        for n in 0..command::CHAT_BURST {
+            command::enqueue_chat(&mut conn, room, TROY, 3, format!("{n}"))
+                .await
+                .expect("enqueue")
+                .expect("queued");
+        }
+        age_the_queue(&mut conn, 15).await;
+        assert_eq!(
+            command::enqueue_chat(&mut conn, room, TROY, 3, "more".into())
+                .await
+                .expect("enqueue"),
+            None
+        );
+        age_the_queue(&mut conn, 30).await;
+        assert!(
+            command::enqueue_chat(&mut conn, room, TROY, 3, "more".into())
+                .await
+                .expect("enqueue")
+                .is_some()
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_command_round_trips_through_the_queue() {
     with_db(|pool| async move {

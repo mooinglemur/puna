@@ -43,7 +43,8 @@ function page({ slots, store = {}, action = "/journal/one/chat", answer }) {
   };
   const sent = [];
   const env = { text, slot, send, form, replies, replyText, sent, store, listeners };
-  new Function("document", "window", "fetch", source)(
+  env.now = 0;
+  new Function("document", "window", "fetch", "setTimeout", "Date", source)(
     { getElementById: (id) => byId[id] },
     {
       PunaToggles: {
@@ -56,9 +57,18 @@ function page({ slots, store = {}, action = "/journal/one/chat", answer }) {
     (url, options) => {
       sent.push({ url, options });
       if (env.during) env.during();
-      return answer();
-    }
+      return answer(url, sent.length);
+    },
+    // A wait passes at once, and moves the clock by what it was for.
+    (fn, ms) => {
+      env.now += ms;
+      setTimeout(fn, 0);
+    },
+    { now: () => env.now }
   );
+  env.settle = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  };
   env.say = async (line) => {
     text.value = line;
     listeners["form:submit"]({ preventDefault() {} });
@@ -105,6 +115,85 @@ exports.run = async function (t) {
   await p.say("slow");
   t.check("a line still in flight is not offered for resending", p.text.value === "");
   t.check("and is not reported as refused", !/refused/.test(p.replies.className));
+
+  // A send that outlasts its request, answered by whatever `then` says about the line.
+  const pending = { ok: false, pending: true, id: "abc", lines: [] };
+  const late = (then) => (url, n) => (n === 1 ? json(pending)() : then(url, n));
+
+  p = page({ slots: ["3"], answer: late(json({ ok: true, lines: ["[Hint]: found"] })) });
+  await p.say("!hint Lamp");
+  await p.settle();
+  t.check("a pending line is asked about by its id", p.sent[1].url === "/journal/one/chat/abc");
+  t.check(
+    "its reply is shown late, under the line it answers",
+    p.replyText.textContent === "> !hint Lamp\n[Hint]: found" && p.text.value === ""
+  );
+
+  p = page({ slots: ["3"], answer: late(json({ ok: true, lines: [] })) });
+  await p.say("hello");
+  await p.settle();
+  t.check("a late success with nothing to say takes the notice away", p.replies.hidden === true);
+
+  p = page({ slots: ["3"], answer: late(json({ ok: false, lines: ["not sent"] })) });
+  await p.say("!release");
+  await p.settle();
+  t.check("a line dropped after all comes back", p.text.value === "!release");
+  t.check("and says so", /not sent/.test(p.replyText.textContent));
+
+  let held;
+  p = page({ slots: ["3"], answer: late(() => new Promise((resolve) => (held = resolve))) });
+  await p.say("!release");
+  p.text.value = "something else";
+  held(await json({ ok: false, lines: ["not sent"] })());
+  await p.settle();
+  t.check("but not over something else", p.text.value === "something else");
+
+  p = page({ slots: ["3"], answer: late(json({ ok: false, uncertain: true, lines: ["maybe"] })) });
+  await p.say("!hint Lamp");
+  await p.settle();
+  t.check("a line that may have been sent does not come back", p.text.value === "");
+  t.check("and is marked", /refused/.test(p.replies.className) && /maybe/.test(p.replyText.textContent));
+
+  p = page({ slots: ["3"], answer: json({ ok: false, uncertain: true, lines: ["maybe"] }) });
+  await p.say("!hint Lamp");
+  t.check("the same when it is known at once", p.text.value === "" && p.sent.length === 1);
+
+  const flaky = [
+    () => Promise.reject(new TypeError("down")),
+    () => Promise.resolve({ ok: false, status: 503 }),
+    json(pending),
+    json({ ok: true, lines: ["done"] }),
+  ];
+  p = page({ slots: ["3"], answer: late((url, n) => flaky[n - 2]()) });
+  await p.say("!players");
+  await p.settle();
+  t.check("a restart of the web tier is waited out", /done/.test(p.replyText.textContent));
+
+  p = page({ slots: ["3"], answer: late(() => Promise.resolve({ ok: false, status: 404 })) });
+  await p.say("hi");
+  await p.settle();
+  t.check("a refusal to say ends it", p.sent.length === 2 && /may or may not/.test(p.replyText.textContent));
+
+  p = page({ slots: ["3"], answer: late(() => Promise.reject(new TypeError("down"))) });
+  await p.say("hi");
+  for (let i = 0; i < 20; i++) await p.settle();
+  t.check("and nothing is asked about forever", p.sent.length < 100 && /may or may not/.test(p.replyText.textContent));
+
+  // A newer message is not wiped by an older line having nothing to say.
+  p = page({
+    slots: ["3"],
+    answer: (url, n) =>
+      n === 1
+        ? json(pending)()
+        : n === 2
+          ? new Promise((resolve) => (held = resolve))
+          : json({ ok: true, lines: ["newer"] })(),
+  });
+  await p.say("slow");
+  await p.say("!players");
+  held(await json({ ok: true, lines: [] })());
+  await p.settle();
+  t.check("an older line does not wipe a newer reply", p.replyText.textContent === "newer" && !p.replies.hidden);
 
   p = page({ slots: ["3"], answer: json({ ok: true, lines: [] }) });
   p.during = () => {

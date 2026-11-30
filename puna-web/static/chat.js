@@ -32,8 +32,18 @@
     if (slot.tagName === "SELECT" && toggles) toggles.remember(KEY, slot.value);
   }
 
+  // How long to go on asking about one line, and how long to leave a failed ask. The server holds
+  // each ask open for seconds, so a wait is only wanted when one fails outright. Past the point at
+  // which a line the orchestrator dropped is given up on, so the usual end is an answer.
+  var GIVE_UP_MS = 180000;
+  var RETRY_MS = 2000;
+
+  // Bumped by every message, so a late answer can tell whether its own is still the one showing.
+  var showing = 0;
+
   // `textContent`, always: these are the room's words, and some of them are other players'.
   function show(lines, ok) {
+    showing++;
     replies.className = "chat-replies" + (ok ? "" : " refused");
     replyText.textContent = lines.join("\n");
     replies.hidden = !lines.length;
@@ -42,19 +52,69 @@
 
   // What to do with an answer: the lines to show, and whether the box is done with its text.
   //
-  // A line still in flight is done with: putting it back invites sending it twice. A refused one is
-  // kept, because the next thing its author does is fix it.
+  // A line still in flight, or one that may have arrived, is done with: putting it back invites
+  // sending it twice. A refused one is kept, because the next thing its author does is fix it.
   function outcome(answer) {
     if (answer.pending) {
-      return {
-        lines: ["The room has not answered yet. If it took that, it will appear in the feed."],
-        ok: true,
-        clear: true
-      };
+      return { lines: ["Still waiting for the room…"], ok: true, clear: true, id: answer.id };
     }
     var lines = Array.isArray(answer.lines) ? answer.lines : [];
     if (answer.ok) return { lines: lines, ok: true, clear: true };
-    return { lines: lines.length ? lines : ["That was not sent."], ok: false, clear: false };
+    return {
+      lines: lines.length ? lines : ["That was not sent."],
+      ok: false,
+      clear: !!answer.uncertain
+    };
+  }
+
+  var LOST = {
+    ok: false,
+    uncertain: true,
+    lines: ["There is no answer from the room, so that may or may not have been sent."]
+  };
+
+  // Ask what became of a line until there is an answer or it is hopeless.
+  function ask(id, until) {
+    function again() {
+      if (Date.now() >= until) return LOST;
+      return new Promise(function (resolve) {
+        setTimeout(resolve, RETRY_MS);
+      }).then(function () {
+        return ask(id, until);
+      });
+    }
+    return fetch(form.getAttribute("action") + "/" + encodeURIComponent(id), {
+      headers: { Accept: "application/json" },
+      redirect: "manual"
+    }).then(function (response) {
+      // A rollout of the web tier answers badly for a moment; a line this session may not ask about
+      // will not become one it may.
+      if (response.status >= 500) return again();
+      if (!response.ok) return LOST;
+      return response.json().then(function (answer) {
+        if (!answer.pending) return answer;
+        return Date.now() >= until ? LOST : ask(id, until);
+      });
+    }, again);
+  }
+
+  // The answer to a line that outlasted its send, which is no longer what the page is about: named,
+  // and never at the expense of a newer message.
+  function follow(id, line, mine) {
+    ask(id, Date.now() + GIVE_UP_MS)
+      .catch(function () {
+        return LOST;
+      })
+      .then(function (answer) {
+        var result = outcome(answer);
+        if (result.lines.length) {
+          show(["> " + line].concat(result.lines), result.ok);
+        } else if (showing === mine) {
+          show([], true);
+        }
+        // Back for another try, unless something else has been started since.
+        if (!result.clear && text.value === "") text.value = line;
+      });
   }
 
   function submit(event) {
@@ -88,6 +148,7 @@
         // Only the line that was sent, never one typed while it was on its way.
         if (result.clear && text.value === line) text.value = "";
         send.disabled = false;
+        if (result.id) follow(result.id, line, showing);
       });
   }
 
