@@ -2095,10 +2095,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "num-traits"
@@ -2166,17 +2185,19 @@ dependencies = [
 
 [[package]]
 name = "pahoa-datastore"
-version = "0.1.0"
-source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=a746014694de706d94f09aeb4c3ee44e4c7cee05#a746014694de706d94f09aeb4c3ee44e4c7cee05"
+version = "0.2.0"
+source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=8a28c0f1eb57d7b52ed45ed60125e54809c3276b#8a28c0f1eb57d7b52ed45ed60125e54809c3276b"
 dependencies = [
+ "num-bigint",
+ "num-traits",
  "serde_json",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "pahoa-multidata"
-version = "0.1.0"
-source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=a746014694de706d94f09aeb4c3ee44e4c7cee05#a746014694de706d94f09aeb4c3ee44e4c7cee05"
+version = "0.2.0"
+source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=8a28c0f1eb57d7b52ed45ed60125e54809c3276b#8a28c0f1eb57d7b52ed45ed60125e54809c3276b"
 dependencies = [
  "flate2",
  "pahoa-pickle",
@@ -2187,17 +2208,19 @@ dependencies = [
 
 [[package]]
 name = "pahoa-net"
-version = "0.1.0"
-source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=a746014694de706d94f09aeb4c3ee44e4c7cee05#a746014694de706d94f09aeb4c3ee44e4c7cee05"
+version = "0.2.0"
+source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=8a28c0f1eb57d7b52ed45ed60125e54809c3276b#8a28c0f1eb57d7b52ed45ed60125e54809c3276b"
 dependencies = [
  "bytes",
  "flate2",
  "httparse",
+ "pahoa-datastore",
  "pahoa-multidata",
  "pahoa-proto",
  "pahoa-room",
  "rustls",
  "rustls-pemfile",
+ "serde",
  "serde_json",
  "sha1",
  "thiserror 2.0.20",
@@ -2208,16 +2231,16 @@ dependencies = [
 
 [[package]]
 name = "pahoa-pickle"
-version = "0.1.0"
-source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=a746014694de706d94f09aeb4c3ee44e4c7cee05#a746014694de706d94f09aeb4c3ee44e4c7cee05"
+version = "0.2.0"
+source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=8a28c0f1eb57d7b52ed45ed60125e54809c3276b#8a28c0f1eb57d7b52ed45ed60125e54809c3276b"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "pahoa-proto"
-version = "0.1.0"
-source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=a746014694de706d94f09aeb4c3ee44e4c7cee05#a746014694de706d94f09aeb4c3ee44e4c7cee05"
+version = "0.2.0"
+source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=8a28c0f1eb57d7b52ed45ed60125e54809c3276b#8a28c0f1eb57d7b52ed45ed60125e54809c3276b"
 dependencies = [
  "pahoa-multidata",
  "serde",
@@ -2227,16 +2250,16 @@ dependencies = [
 
 [[package]]
 name = "pahoa-pyrandom"
-version = "0.1.0"
-source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=a746014694de706d94f09aeb4c3ee44e4c7cee05#a746014694de706d94f09aeb4c3ee44e4c7cee05"
+version = "0.2.0"
+source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=8a28c0f1eb57d7b52ed45ed60125e54809c3276b#8a28c0f1eb57d7b52ed45ed60125e54809c3276b"
 dependencies = [
  "sha2 0.10.9",
 ]
 
 [[package]]
 name = "pahoa-room"
-version = "0.1.0"
-source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=a746014694de706d94f09aeb4c3ee44e4c7cee05#a746014694de706d94f09aeb4c3ee44e4c7cee05"
+version = "0.2.0"
+source = "git+https://git.mooinglemur.com/mooinglemur/pahoa.git?rev=8a28c0f1eb57d7b52ed45ed60125e54809c3276b#8a28c0f1eb57d7b52ed45ed60125e54809c3276b"
 dependencies = [
  "flate2",
  "pahoa-datastore",

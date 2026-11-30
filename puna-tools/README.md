@@ -34,7 +34,7 @@ against pahoa's own default of `auto`: with collect on, a slot that goals is han
 outstanding item addressed to it at once, so the cascade delivers twice over and the traffic stops
 resembling play. Termination is unaffected, since that rests on auto-release.
 
-The generator stamp is **0.6.7**, the newest version upstream has actually released.
+The generator stamp is **0.6.8**, the newest version upstream has actually released.
 
 Each game's package carries a **checksum**, computed the way Archipelago computes it: sha1 over the
 package's canonical JSON. It is not decoration: a client skips any game the server did not give it a

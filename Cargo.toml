@@ -75,12 +75,15 @@ puna-core = { path = "puna-core" }
 # explicitly and an explicit value wins** — their fix reaches no Puna room until this side renders a
 # bigger number. The API delta is additive; nothing under `pahoa-multidata` or `pahoa-pickle` was
 # removed or changed.
-pahoa-multidata = { git = "https://git.mooinglemur.com/mooinglemur/pahoa.git", rev = "a746014694de706d94f09aeb4c3ee44e4c7cee05" }
+#
+# Bumped a7460146 -> 8a28c0f1 for `SERVER_VERSION` 0.6.8, the only code that changed in the two
+# parsing crates. Without it Puna refuses a seed demanding 0.6.8 that the room would serve.
+pahoa-multidata = { git = "https://git.mooinglemur.com/mooinglemur/pahoa.git", rev = "8a28c0f1eb57d7b52ed45ed60125e54809c3276b" }
 # The untyped layer under `pahoa-multidata`, taken directly so `puna-tools` can BUILD a `PyObj`
 # tree and write it back out as pickle. **The rev must equal the one above** -- two revs would mean
 # two incompatible `PyObj` types in one graph, and the error would be about a trait not being
 # implemented rather than about a version skew.
-pahoa-pickle = { git = "https://git.mooinglemur.com/mooinglemur/pahoa.git", rev = "a746014694de706d94f09aeb4c3ee44e4c7cee05" }
+pahoa-pickle = { git = "https://git.mooinglemur.com/mooinglemur/pahoa.git", rev = "8a28c0f1eb57d7b52ed45ed60125e54809c3276b" }
 # pahoa's WebSocket layer, for `puna-tools` alone -- **the only client anywhere that negotiates
 # permessage-deflate against a pahoa room.** `tungstenite` rejects a frame with RSV1 set outright
 # (`protocol/mod.rs:643`), so a load run through it is a population the room can share no
@@ -91,7 +94,7 @@ pahoa-pickle = { git = "https://git.mooinglemur.com/mooinglemur/pahoa.git", rev 
 #
 # It is a load-tool dependency and reaches no shipped tier -- `puna-core` and the two binaries do
 # not name it.
-pahoa-net = { git = "https://git.mooinglemur.com/mooinglemur/pahoa.git", rev = "a746014694de706d94f09aeb4c3ee44e4c7cee05" }
+pahoa-net = { git = "https://git.mooinglemur.com/mooinglemur/pahoa.git", rev = "8a28c0f1eb57d7b52ed45ed60125e54809c3276b" }
 
 anyhow = "1.0"
 async-trait = "0.1"

@@ -39,19 +39,11 @@ pub const ITEMS_HANDLING_ALL: u8 = 0b111;
 
 /// The version a client claims.
 ///
-/// **0.6.7 because that is what upstream has actually released.** pahoa is moving its own
-/// `SERVER_VERSION` to the same value until 0.6.8 ships, and the two are not independent: a room
-/// running `compatibility = 0` (tournament mode) refuses any client whose version is not
-/// **exactly** the server's (`pahoa-room/src/room.rs:505`, `IncompatibleVersion`). Under the
-/// default `compatibility = 2` only the seed's floor applies, which is `MIN_CLIENT_VERSION` = 0.5.0
-/// for any generator at or past 0.6.2.
-///
-/// So: matching pahoa exactly is what keeps this usable against a tournament-mode room, and the
-/// floor is what keeps it usable everywhere else. The floor half is asserted against the pinned
-/// crate rather than trusted; see `the_client_version_clears_pahoas_floor`. Once pahoa's move
-/// lands and the pin catches up, this is a candidate for reading `pahoa_room::SERVER_VERSION`
-/// directly: a fact from the same rev beats a number transcribed from another repository.
-const CLIENT_VERSION: (u32, u32, u32) = (0, 6, 7);
+/// pahoa's own, read from the pinned crate, because a room running `compatibility = 0` (tournament
+/// mode) refuses any client whose version is not **exactly** the server's (`IncompatibleVersion`).
+/// Against such a room the pin has to be in step with the image it runs. Under the default
+/// `compatibility = 2` only the seed's floor applies; see `the_client_version_clears_pahoas_floor`.
+const CLIENT_VERSION: pahoa_multidata::Version = pahoa_multidata::SERVER_VERSION;
 
 /// How long a rate holds on average. Bursts happen inside it; the average comes out over it.
 const WINDOW: Duration = Duration::from_secs(10);
@@ -827,9 +819,9 @@ async fn dial(config: &Config, plan: &SlotPlan, role: Role, totals: &Totals) -> 
             // reconnect, and three sockets on one slot are three clients.
             uuid: &format!("puna-tools-{}-{role:?}", plan.slot),
             version: Version {
-                major: CLIENT_VERSION.0,
-                minor: CLIENT_VERSION.1,
-                build: CLIENT_VERSION.2,
+                major: CLIENT_VERSION.major,
+                minor: CLIENT_VERSION.minor,
+                build: CLIENT_VERSION.build,
                 class: "Version",
             },
             items_handling: config.items_handling,
@@ -1649,18 +1641,13 @@ mod tests {
     /// `MIN_CLIENT_VERSION` for any seed from a generator at or past 0.6.2, and the failure is a
     /// refusal on every slot at once, worth catching when the pin moves rather than in a run.
     ///
-    /// The *other* constraint cannot be asserted here and is stated instead: a room with
-    /// `compatibility = 0` demands an exact match with pahoa's own `SERVER_VERSION`, which lives in
-    /// `pahoa-room`. This crate reaches that only transitively, so the two are kept equal by hand
-    /// until it is worth depending on directly.
+    /// The *other* constraint, an exact match under `compatibility = 0`, holds by construction:
+    /// `CLIENT_VERSION` is pahoa's own.
     #[test]
     fn the_client_version_clears_pahoas_floor() {
-        let claimed =
-            pahoa_multidata::Version::new(CLIENT_VERSION.0, CLIENT_VERSION.1, CLIENT_VERSION.2);
-
         assert!(
-            claimed >= pahoa_multidata::MIN_CLIENT_VERSION,
-            "a client claiming {claimed} is refused by any modern seed"
+            CLIENT_VERSION >= pahoa_multidata::MIN_CLIENT_VERSION,
+            "a client claiming {CLIENT_VERSION} is refused by any modern seed"
         );
     }
 

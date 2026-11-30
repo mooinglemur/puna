@@ -473,8 +473,8 @@ fn slot_from_filename(name: &str) -> Option<u32> {
 /// form; pinned NEWER, Puna accepts one the room refuses, which is exactly the behavior the vacuous
 /// arm had, so nothing is worse than it was.
 ///
-/// The margin makes it cheap either way: every seed in the corpus demands 0.5.0 against pahoa's
-/// 0.6.7, so this binds only on a seed from the future.
+/// The margin makes it cheap either way: every seed in the corpus demands 0.5.0, far below pahoa's
+/// own version, so this binds only on a seed from the future.
 pub fn load_refusal(data: &MultiData) -> Option<String> {
     if let Some(reason) = bomb_refusal(data) {
         return Some(reason);

@@ -64,11 +64,10 @@ const PROGRESSION_SHARE: f64 = 0.25;
 /// much older client floor: a synthetic seed claiming to be ancient would quietly accept clients
 /// this tool would never send.
 ///
-/// **0.6.7, because that is the newest version upstream has actually released.** A synthetic seed
-/// is meant to be indistinguishable from a real one everywhere it can cheaply be, and a generator
-/// stamp naming an unreleased version is the sort of detail that makes somebody doubt a whole
-/// fixture. It moves to 0.6.8 when upstream ships it.
-const GENERATOR_VERSION: (i64, i64, i64) = (0, 6, 7);
+/// **The newest version upstream has actually released.** A synthetic seed is meant to be
+/// indistinguishable from a real one everywhere it can cheaply be, and a generator stamp naming an
+/// unreleased version is the sort of detail that makes somebody doubt a whole fixture.
+const GENERATOR_VERSION: (i64, i64, i64) = (0, 6, 8);
 
 /// The oldest server that may host this seed. `validate` refuses a room older than it.
 const MINIMUM_SERVER_VERSION: (i64, i64, i64) = (0, 5, 0);
@@ -746,7 +745,7 @@ mod tests {
         ] {
             let (zip, _) = build(&s).expect("build");
             let data = parse(&zip);
-            data.validate(pahoa_multidata::Version::new(0, 6, 7))
+            data.validate(pahoa_multidata::SERVER_VERSION)
                 .unwrap_or_else(|e| panic!("{s:?} would not load: {e}"));
 
             assert_eq!(data.slot_info.len(), s.players + s.spectators, "{s:?}");
@@ -779,7 +778,7 @@ mod tests {
             assert_eq!(info.game, "Archipelago");
         }
         // The contiguity rule is over declared ids, and `validate` is what enforces it.
-        data.validate(pahoa_multidata::Version::new(0, 6, 7))
+        data.validate(pahoa_multidata::SERVER_VERSION)
             .expect("a seed with spectators must load");
     }
 
