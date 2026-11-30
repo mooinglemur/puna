@@ -21,6 +21,63 @@ async fn a_room(conn: &mut diesel_async::AsyncPgConnection) -> puna_core::ids::R
     insert_room(conn, generation, "running").await
 }
 
+/// A player's chat line is queued with no role, claimed like anything else, kept off the console's
+/// history, and refused once its sender is going too fast.
+#[tokio::test]
+async fn a_chat_line_queues_without_a_role_and_is_rate_limited() {
+    with_db(|pool| async move {
+        let mut conn = pool.get().await.expect("connection");
+        let room = a_room(&mut conn).await;
+
+        for n in 0..command::CHAT_BURST {
+            let sent = command::enqueue_chat(&mut conn, room, TROY, 3, format!("line {n}"))
+                .await
+                .expect("enqueue");
+            assert!(sent.is_some(), "line {n} was refused inside the burst");
+        }
+        assert_eq!(
+            command::enqueue_chat(&mut conn, room, TROY, 3, "one more".into())
+                .await
+                .expect("enqueue"),
+            None,
+            "the burst is not a limit"
+        );
+
+        // The limit is per person, not per room.
+        user::upsert(&mut conn, TROY + 1, "another")
+            .await
+            .expect("a user");
+        assert!(
+            command::enqueue_chat(&mut conn, room, TROY + 1, 4, "hi".into())
+                .await
+                .expect("enqueue")
+                .is_some()
+        );
+
+        let claimed = command::claim(&mut conn)
+            .await
+            .expect("claim")
+            .expect("a row");
+        assert_eq!(claimed.requested_role, None);
+        assert_eq!(
+            claimed.command,
+            RoomCommand::Chat {
+                slot: 3,
+                text: "line 0".into()
+            }
+        );
+
+        assert!(
+            command::recent(&mut conn, room, 20)
+                .await
+                .expect("recent")
+                .is_empty(),
+            "chat reached the console's history"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_command_round_trips_through_the_queue() {
     with_db(|pool| async move {
@@ -42,7 +99,7 @@ async fn a_command_round_trips_through_the_queue() {
             .expect("the row");
         assert_eq!(queued.command, command, "the typed command survived JSONB");
         assert_eq!(queued.state, "pending");
-        assert_eq!(queued.requested_role, RoomRole::Helper);
+        assert_eq!(queued.requested_role, Some(RoomRole::Helper));
         assert!(!queued.is_finished());
 
         let claimed = command::claim(&mut conn)

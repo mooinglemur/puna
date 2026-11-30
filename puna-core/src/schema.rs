@@ -186,7 +186,7 @@ diesel::table! {
         id -> Uuid,
         room_id -> Uuid,
         requested_by -> Int8,
-        requested_role -> RoomRole,
+        requested_role -> Nullable<RoomRole>,
         command -> Jsonb,
         state -> CommandState,
         result -> Nullable<Jsonb>,

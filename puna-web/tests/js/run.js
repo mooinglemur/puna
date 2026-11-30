@@ -70,14 +70,21 @@ const tests = fs
   .filter((name) => name.endsWith(".test.js"))
   .sort();
 
-for (const name of tests) {
-  console.log(name);
-  require(path.join(here, name)).run({ check });
-}
+// Awaited, so an async `run` is finished before the count is taken. Otherwise its checks land after
+// `process.exit` and a file full of failures passes.
+(async function () {
+  for (const name of tests) {
+    console.log(name);
+    await require(path.join(here, name)).run({ check });
+  }
 
-check("at least one test file ran", tests.length >= 1);
+  check("at least one test file ran", tests.length >= 1);
 
-console.log(
-  (failures ? "FAILED" : "ok") + ": " + (checks - failures) + "/" + checks + " checks"
-);
-process.exit(failures ? 1 : 0);
+  console.log(
+    (failures ? "FAILED" : "ok") + ": " + (checks - failures) + "/" + checks + " checks"
+  );
+  process.exit(failures ? 1 : 0);
+})().catch(function (error) {
+  console.error(error);
+  process.exit(1);
+});

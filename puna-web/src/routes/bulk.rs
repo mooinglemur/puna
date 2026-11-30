@@ -535,7 +535,7 @@ async fn apply(
     // is the whole check. Kept rather than dropped because a command that changes tier later must
     // be caught here by the same expression that catches it in the console.
     if let Some(command) = commands.first()
-        && access.role() < command.required_role()
+        && !command.permitted_to(access.role())
     {
         return Err(forbidden(
             "that action needs an organizer, and you are a helper here",
@@ -758,7 +758,7 @@ mod tests {
             };
             assert_eq!(
                 command.required_role(),
-                RoomRole::Helper,
+                Some(RoomRole::Helper),
                 "{name} is offered on a helper's panel and needs more than a helper"
             );
         }

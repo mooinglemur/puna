@@ -761,7 +761,7 @@ mod tests {
         for (name, value) in [
             ("slot_auth", "none"),
             ("patch_policy", "claimed"),
-            ("journal_policy", "feed"),
+            ("journal_policy", "chat"),
             ("tracker_policy", "link"),
         ] {
             let expected = format!(r#"name="{name}" value="{value}" checked"#);
@@ -781,7 +781,8 @@ mod tests {
             );
             assert!(puna_core::model::room::SlotAuth::parse(value).is_some());
         }
-        for value in ["full", "feed", "disabled"] {
+        for value in ["full", "chat", "feed", "disabled"] {
+            assert!(html.contains(&format!(r#"name="journal_policy" value="{value}""#)));
             assert!(puna_core::model::room::JournalPolicy::parse(value).is_some());
         }
         for value in ["link", "members", "disabled"] {
@@ -840,8 +841,8 @@ mod tests {
         // building the text in script would leave an unscripted reader with unlabelled radios.
         let hints = html.matches("data-for=").count();
         assert_eq!(
-            hints, 13,
-            "expected one hint for each of the 13 explained options, found {hints}"
+            hints, 14,
+            "expected one hint for each of the 14 explained options, found {hints}"
         );
 
         // Unchecked, and it says what it is for: this is pahoa's in-game `!admin login` and not

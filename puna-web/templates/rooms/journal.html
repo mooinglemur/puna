@@ -52,7 +52,7 @@ runs.</span>
    screen reader, which is the rule `.notice`/`.warning`/`.error` already follow by carrying a left
    border as well as a color. `aria-hidden`, because the text it decorates is the accessible copy
    and announcing both would say everything twice. #}
-<p id="journal-status" class="notice" data-feed="{{ room.journal_id }}">
+<p id="journal-status" class="notice" data-feed="{{ room.journal_id }}" data-scope="{{ scope }}">
 <span id="journal-link" class="link-state" aria-hidden="true"></span>
 <span id="journal-message">Connecting to the room's feed&hellip;</span>
 </p>
@@ -139,7 +139,7 @@ lines
        aria-label="Filter the feed" title="Show only lines containing this text. Matched against
 what is on screen, so a player's name, an item, a location or a time of day all work. The feed
 keeps following while it is set.">
-{% if sees_everything %}
+{% if sees_more_than_gameplay %}
 <label title="Show only what happened in the games: items, links, goals, and worlds released or
 collected. This is what a viewer at this room's public feed tier is sent.">
 <input type="checkbox" data-toggle="journal.gameplay-only" id="journal-filter-gameplay"> Gameplay
@@ -164,6 +164,32 @@ is the window chosen above rather than the room's whole history."></span>
    meant to help. Polite lets it finish a sentence first. #}
 <div id="journal" class="journal" role="log" aria-live="polite" aria-label="Room feed"></div>
 
+{# Only for somebody holding a slot here, on a room whose policy accepts chat: the route decides, and
+   checks again. The line itself arrives in the feed above, like anybody else's; `#journal-replies`
+   is for what the room says to the sender alone. Addressed by the FEED's id, as everything on this
+   page is. `hidden` until `chat.js` reveals it. #}
+{% if !chat_slots.is_empty() %}
+<div id="journal-replies" class="chat-replies" role="status" hidden>
+<button type="button" class="chat-dismiss" aria-label="Dismiss">&times;</button>
+<pre id="journal-reply-text"></pre>
+</div>
+<form id="journal-chat" class="feed-chat" method="post" action="/journal/{{ room.journal_id }}/chat" hidden>
+{% if chat_slots.len() == 1 %}
+<span class="chat-as">{{ chat_slots[0].player_name }}</span>
+<input type="hidden" name="slot" value="{{ chat_slots[0].slot_number }}">
+{% else %}
+<select name="slot" aria-label="Send as">
+{% for slot in &chat_slots %}
+<option value="{{ slot.slot_number }}">{{ slot.player_name }}</option>
+{% endfor %}
+</select>
+{% endif %}
+<input type="text" name="text" maxlength="{{ max_chat }}" autocomplete="off" required
+       aria-label="Message" placeholder="Chat, or a !command">
+<button type="submit">Send</button>
+</form>
+{% endif %}
+
 {% endblock %}
 {% block scripts %}
 <script src="/static/localtime.js?v={{ base.static_version }}" defer></script>
@@ -173,4 +199,7 @@ is the window chosen above rather than the room's whole history."></span>
    the feed unfiltered. Both are `defer`, which executes in document order. #}
 <script src="/static/toggles.js?v={{ base.static_version }}" defer></script>
 <script src="/static/journal.js?v={{ base.static_version }}" defer></script>
+{% if !chat_slots.is_empty() %}
+<script src="/static/chat.js?v={{ base.static_version }}" defer></script>
+{% endif %}
 {% endblock %}

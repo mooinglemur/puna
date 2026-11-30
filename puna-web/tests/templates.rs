@@ -776,31 +776,60 @@ fn every_publicly_visible_record_has_a_renderer() {
     // "everything up to the first semicolon" reads the declaration's own length and finds no
     // strings at all. The floor assertion below is what caught that, which is the entire reason a
     // lint that scans for a list states a minimum.
-    let list = routes
-        .split_once("pub const PUBLIC_KINDS")
-        .expect("PUBLIC_KINDS")
-        .1;
-    let list = list.split_once('=').expect("an initializer").1;
-    let list = list.split_once(';').expect("a terminated list").0;
-    let kinds: Vec<&str> = list
-        .split('"')
-        .skip(1)
-        .step_by(2)
-        .filter(|k| !k.is_empty())
-        .collect();
+    let listed = |name: &str, floor: usize| -> Vec<String> {
+        let list = routes
+            .split_once(&format!("pub const {name}"))
+            .unwrap_or_else(|| panic!("no {name}"))
+            .1;
+        let list = list.split_once('=').expect("an initializer").1;
+        let list = list.split_once(';').expect("a terminated list").0;
+        let kinds: Vec<String> = list
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+            .collect();
+        assert!(
+            kinds.len() >= floor,
+            "read {} kinds out of {name}, so this lint is checking almost nothing",
+            kinds.len()
+        );
+        kinds
+    };
 
-    assert!(
-        kinds.len() >= 5,
-        "read {} public kinds out of PUBLIC_KINDS, so this lint is checking almost nothing",
-        kinds.len()
-    );
-    for kind in kinds {
+    for kind in listed("PUBLIC_KINDS", 5)
+        .into_iter()
+        .chain(listed("CHAT_KINDS", 3))
+    {
         assert!(
             code.contains(&format!("case \"{kind}\":")),
             "`{kind}` is sent to a public viewer and `journal.js` has no case for it, so it \
              renders as raw JSON to everybody holding the feed link"
         );
     }
+}
+
+/// `chat.js` gives up silently without any one of these ids, and the form it reveals is then never
+/// shown. Loaded after `toggles.js`, or a remembered slot is never restored.
+#[test]
+fn the_chat_input_agrees_across_markup_and_script() {
+    let markup = std::fs::read_to_string(source("templates/rooms/journal.html")).expect("template");
+    let script = std::fs::read_to_string(source("static/chat.js")).expect("chat.js");
+    let code = code_only(&script);
+    for id in ["journal-chat", "journal-replies", "journal-reply-text"] {
+        assert!(code.contains(&format!("getElementById(\"{id}\")")), "{id}");
+        assert!(markup.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+    for name in ["slot", "text"] {
+        assert!(code.contains(&format!("form.elements.{name}")), "{name}");
+        assert!(markup.contains(&format!("name=\"{name}\"")), "{name}");
+    }
+    assert!(code.contains(".chat-dismiss") && markup.contains("class=\"chat-dismiss\""));
+    assert!(
+        markup.find("/static/toggles.js").expect("toggles.js")
+            < markup.find("/static/chat.js").expect("chat.js")
+    );
 }
 
 /// **The whole-feed walk clears its in-flight flag before asking for the next page.**
@@ -2424,7 +2453,7 @@ fn a_disabled_journal_is_refused_where_the_room_is_resolved() {
         .1;
     let body = readable.split_once("\n}\n").map_or(readable, |(b, _)| b);
     assert!(
-        body.contains("visibility_for(role, room.journal_policy)"),
+        body.contains("visibility_for(role, owns_a_slot, room.journal_policy)"),
         "readable() does not consult the room's journal policy, so `disabled` reads as `feed` and \
          the setting is inert"
     );
@@ -2451,7 +2480,7 @@ fn the_feed_link_is_gated_on_the_policy_as_well_as_the_tracker() {
     let code = code_only(&source);
     assert!(
         code.contains("let can_see_journal = can_see_tracker")
-            && code.contains("journal::visibility_for(role, room.journal_policy)"),
+            && code.contains("journal::visibility_for(role, owns_a_slot, room.journal_policy)"),
         "the room page decides the feed link without asking the room's journal policy, so a \
          staff-only feed is still linked to everybody"
     );

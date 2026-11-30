@@ -9,10 +9,11 @@
 //!    per-room policy the tracker uses. A race room's feed is behind a login exactly as its
 //!    tracker is.
 //! 2. **How much do they get?** [`room::JournalPolicy`], per room. `disabled` is staff-only,
-//!    `feed` is what happened in the *games* with everything else withheld and counted, `full` is
-//!    the file as written plus the download.
+//!    `feed` is what happened in the *games* with everything else withheld and counted, `chat` is
+//!    that plus [`CHAT_KINDS`] for the room's participants, `full` is the file as written plus the
+//!    download.
 //!
-//! An organizer reads everything under all three, so the column names what the tier below them
+//! An organizer reads everything under all four, so the column names what the tier below them
 //! gets. **The line `feed` draws is gameplay against the room's operation**: item movements, the
 //! Link conventions, goals, and a world released or collected in bulk: the wall of *"X sent Y to Z
 //! (location)"* the room already broadcasts to every unfiltered client, plus the lines that explain
@@ -31,7 +32,13 @@
 //!
 //! **Half of this is not expressible.** If the download served the file while the socket filtered
 //! it, the filter would be decorative: the file is *where the withheld records are*. So `full`
-//! opens both and `feed` opens neither, and there is no arm that opens one.
+//! opens both and the rest open neither, and there is no arm that opens one.
+//!
+//! ## Talking back
+//!
+//! On a `chat` or `full` room, somebody holding a slot may also speak as it: see [`chat`]. It is
+//! addressed by the feed's id like everything else here, and goes through the command queue because
+//! this tier has no route to a room.
 //!
 //! ## This module previously said the opposite, and the mistake is worth keeping
 //!
@@ -49,15 +56,19 @@
 //! evidence about a corpus. `JournalEvent`'s constructors in `pahoa-room/src/effect.rs` are the
 //! authority, and [`PUBLIC_KINDS`] is transcribed against them rather than against a file.
 
+use rocket::form::Form;
 use rocket::response::stream::ByteStream;
 use rocket::response::{self, Responder};
-use rocket::{Request, Response, Route, State, get, http::Header, routes};
+use rocket::serde::json::Json;
+use rocket::{FromForm, Request, Response, Route, State, get, http::Header, post, routes};
 use rocket_ws as ws;
 
+use puna_core::model::command::{self, CommandRow};
 use puna_core::model::member::RoomRole;
 use puna_core::model::{room, slot};
 
-use crate::auth::Session;
+use crate::auth::{LoggedInSession, Session};
+use crate::commands::{self, Waiters};
 use crate::error::{Result, not_found};
 use crate::journal;
 use crate::params::JournalParam;
@@ -66,7 +77,7 @@ use crate::tpl::TplContext;
 use crate::{DataDir, Pool};
 
 pub fn routes() -> Vec<Route> {
-    routes![page, download, feed]
+    routes![page, download, feed, chat]
 }
 
 /// How often a follower looks for new records.
@@ -152,7 +163,10 @@ pub const PUBLIC_KINDS: [&str; 7] = [
     "collect",
 ];
 
-/// Fields of a `release` or `collect` that a `feed` viewer may see.
+/// What a participant of a `chat` room sees on top of [`PUBLIC_KINDS`].
+pub const CHAT_KINDS: [&str; 3] = ["chat", "connected", "disconnected"];
+
+/// Fields of a `release` or `collect` that a viewer below [`Visibility::Everything`] may see.
 ///
 /// **`trigger` is deliberately absent**, and this is a decision against pahoa's own recommendation
 /// rather than an oversight. Their letter argued for rendering it: `goal`, `admin`, `player` and
@@ -175,8 +189,8 @@ const PUBLIC_BULK_FIELDS: [&str; 6] = ["type", "at", "team", "slot", "player", "
 /// One record as this viewer may see it.
 ///
 /// Almost always the record unchanged: visibility is a whole-record decision for every type but
-/// two. `release` and `collect` are the exception: public to a `feed` viewer, and narrowed to
-/// [`PUBLIC_BULK_FIELDS`] for them alone.
+/// two. `release` and `collect` are the exception: public, and narrowed to [`PUBLIC_BULK_FIELDS`]
+/// for everybody below [`Visibility::Everything`].
 ///
 /// Takes the record by value and returns it, so a caller cannot go on holding the unnarrowed one by
 /// accident.
@@ -205,17 +219,6 @@ fn as_seen(event: serde_json::Value, visibility: Visibility) -> serde_json::Valu
     )
 }
 
-/// Whether one record may be shown to a viewer at the `feed` tier.
-///
-/// Fails closed: a record with no `type`, or a `type` this build has never heard of, is withheld. A
-/// `feed` built today must not start publishing whatever pahoa adds tomorrow.
-pub fn is_public(event: &serde_json::Value) -> bool {
-    event
-        .get("type")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|kind| PUBLIC_KINDS.contains(&kind))
-}
-
 /// How much of the history this viewer gets.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Visibility {
@@ -223,8 +226,37 @@ pub enum Visibility {
     /// two without their `trigger`. Anyone the room's `tracker_policy` admits. See [`PUBLIC_KINDS`]
     /// and [`PUBLIC_BULK_FIELDS`].
     Feed,
+    /// That and [`CHAT_KINDS`]. A participant of a `chat` room.
+    Chat,
     /// The file as written. Organizers.
     Everything,
+}
+
+impl Visibility {
+    /// Whether this viewer may be sent one record.
+    ///
+    /// Below [`Self::Everything`] this fails closed: a record with no `type`, or a `type` this build
+    /// has never heard of, is withheld. A feed built today must not start publishing whatever pahoa
+    /// adds tomorrow.
+    fn admits(self, event: &serde_json::Value) -> bool {
+        let Some(kind) = event.get("type").and_then(serde_json::Value::as_str) else {
+            return self == Self::Everything;
+        };
+        match self {
+            Self::Everything => true,
+            Self::Chat => PUBLIC_KINDS.contains(&kind) || CHAT_KINDS.contains(&kind),
+            Self::Feed => PUBLIC_KINDS.contains(&kind),
+        }
+    }
+
+    /// What the page's status line says this feed is limited to, or nothing where it is not.
+    fn scope(self) -> &'static str {
+        match self {
+            Self::Feed => "gameplay only",
+            Self::Chat => "gameplay and chat",
+            Self::Everything => "",
+        }
+    }
 }
 
 /// Resolve the room and decide how much of its history this viewer may read.
@@ -258,7 +290,7 @@ async fn readable(
     if !room::may_see_tracker(room.tracker_policy, role.is_some(), owns_a_slot) {
         return Err(not_found("this room's history is not available"));
     }
-    let visibility = visibility_for(role, room.journal_policy)
+    let visibility = visibility_for(role, owns_a_slot, room.journal_policy)
         .ok_or_else(|| not_found("this room's history is not available"))?;
     // **The feed's id is not the room's**, so this is the only place a request under `/journal/`
     // can be attributed to a room at all. A PARAMETER rather than something a handler remembers to
@@ -282,6 +314,7 @@ async fn readable(
 /// organizer's side of it. A helper is bound by the room's policy like anybody else.
 pub(crate) fn visibility_for(
     role: Option<RoomRole>,
+    owns_a_slot: bool,
     policy: room::JournalPolicy,
 ) -> Option<Visibility> {
     if role.is_some_and(|r| r >= RoomRole::Organizer) {
@@ -290,6 +323,10 @@ pub(crate) fn visibility_for(
     match policy {
         room::JournalPolicy::Disabled => None,
         room::JournalPolicy::Feed => Some(Visibility::Feed),
+        // A participant is staff or a slot holder, as everywhere else. Anybody else holding the
+        // link is the audience it was shared with, and gets the gameplay.
+        room::JournalPolicy::Chat if role.is_some() || owns_a_slot => Some(Visibility::Chat),
+        room::JournalPolicy::Chat => Some(Visibility::Feed),
         room::JournalPolicy::Full => Some(Visibility::Everything),
     }
 }
@@ -307,11 +344,12 @@ pub struct JournalTemplate {
     may_download: bool,
     /// Whether this viewer is being sent more than the gameplay records.
     ///
-    /// **Its own field rather than a second reading of `may_download`**, which is the same
-    /// condition today and is not the same question: one decides whether a link to the file is
-    /// offered, the other whether a *view* control has anything to hide. Sharing the field would
-    /// mean the day either rule moves, the other follows it silently.
-    sees_everything: bool,
+    /// **Its own field rather than a second reading of `may_download`**: one decides whether a link
+    /// to the file is offered, the other whether a *view* control has anything to hide, and a
+    /// participant of a `chat` room is the viewer for whom they differ.
+    sees_more_than_gameplay: bool,
+    /// See [`Visibility::scope`].
+    scope: &'static str,
     /// [`PUBLIC_KINDS`], space separated, for the page's gameplay-only filter.
     ///
     /// **Rendered from the constant rather than retyped in JavaScript.** The filter is a client-side
@@ -321,8 +359,11 @@ pub struct JournalTemplate {
     gameplay_kinds: String,
     /// The slot numbers this viewer holds in this room, space separated. Empty for anybody who
     /// holds none, which is what decides whether the personal filter is offered at all: see
-    /// [`slot::owned_slot_numbers`].
+    /// [`slot::owned_in_room`].
     my_slots: String,
+    /// The slots this viewer may speak as, from here. Empty offers no chat input.
+    chat_slots: Vec<slot::OwnedSlot>,
+    max_chat: usize,
 }
 
 #[get("/journal/<id>")]
@@ -343,8 +384,19 @@ async fn page(
     // Only for somebody signed in and holding a slot here. An anonymous viewer has no slots to be
     // personal about, and the query is skipped rather than run to learn that.
     let my_slots = match session.user_id {
-        Some(user_id) => slot::owned_slot_numbers(&mut conn, room.id, user_id).await?,
+        Some(user_id) => slot::owned_in_room(&mut conn, room.id, user_id).await?,
         None => Vec::new(),
+    };
+
+    let numbers = my_slots
+        .iter()
+        .map(|s| s.slot_number.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let chat_slots = if room.journal_policy.allows_chat() {
+        my_slots
+    } else {
+        Vec::new()
     };
 
     Ok(JournalTemplate {
@@ -352,14 +404,130 @@ async fn page(
         room,
         size,
         may_download: visibility == Visibility::Everything,
-        sees_everything: visibility == Visibility::Everything,
+        sees_more_than_gameplay: visibility != Visibility::Feed,
+        scope: visibility.scope(),
         gameplay_kinds: PUBLIC_KINDS.join(" "),
-        my_slots: my_slots
-            .iter()
-            .map(i32::to_string)
-            .collect::<Vec<_>>()
-            .join(" "),
+        my_slots: numbers,
+        chat_slots,
+        max_chat: command::MAX_CHAT_CHARS,
     })
+}
+
+#[derive(FromForm)]
+struct ChatForm {
+    slot: i32,
+    text: String,
+}
+
+/// Why a slot may not say this, or `None` if it may.
+///
+/// Holding the slot is not the whole of it. Staff have two ways of keeping a holder out of their
+/// own game, and a line sent from here must not be a way around either.
+fn chat_refusal(
+    user: i64,
+    slot: &slot::Slot,
+    auth: room::SlotAuth,
+    text: &str,
+) -> Option<&'static str> {
+    if slot.owner_id != Some(user) {
+        return Some("That is not your slot.");
+    }
+    if slot.locked_at.is_some() {
+        return Some("This slot has been locked by the room's staff.");
+    }
+    // A withheld password is a start gate. Talking is harmless before it lifts; `!release` is not.
+    if auth == room::SlotAuth::PerSlot && slot.password_hidden && text.starts_with('!') {
+        return Some(
+            "Commands are not available until the room's staff release this slot's password.",
+        );
+    }
+    None
+}
+
+fn said(ok: bool, pending: bool, lines: Vec<String>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": ok, "pending": pending, "lines": lines }))
+}
+
+/// What the sender is told about a finished line.
+///
+/// Only the room's own words and the dispatcher's "not running" are repeated. A transport error
+/// names the room's address, which this page is built never to carry.
+fn chat_answer(row: &CommandRow) -> Json<serde_json::Value> {
+    let lines = row
+        .result
+        .as_ref()
+        .map(|r| r.output.clone())
+        .unwrap_or_default();
+    match row.state.as_str() {
+        "ok" => {
+            let ok = row.result.as_ref().is_some_and(|r| r.ok);
+            let lines = if !ok && lines.is_empty() {
+                vec!["The room did not accept that.".to_string()]
+            } else {
+                lines
+            };
+            said(ok, false, lines)
+        }
+        "rejected" => said(false, false, row.error.clone().into_iter().collect()),
+        _ => said(
+            false,
+            false,
+            vec![
+                "The room could not take that message. It may be running a version that does not \
+                 accept chat from here."
+                    .to_string(),
+            ],
+        ),
+    }
+}
+
+/// Say something as one of your slots.
+///
+/// A refusal is an ordinary `200` carrying a sentence, since the caller is a script with somewhere
+/// to show it. Only the two gates in front of the feed itself answer with a status.
+#[post("/journal/<id>/chat", data = "<form>")]
+async fn chat(
+    id: JournalParam,
+    form: Form<ChatForm>,
+    session: LoggedInSession,
+    pool: &State<Pool>,
+    waiters: &State<std::sync::Arc<Waiters>>,
+    tag: &crate::http_metrics::RoomTag,
+) -> Result<Json<serde_json::Value>> {
+    let refuse = |why: &str| Ok(said(false, false, vec![why.to_string()]));
+
+    let mut conn = pool.get().await?;
+    let (room, _) = readable(&mut conn, session.session(), id, tag).await?;
+    if !room.journal_policy.allows_chat() {
+        return refuse("This room's feed does not accept chat.");
+    }
+
+    let text = match command::chat_line(&form.text) {
+        Ok(text) => text,
+        Err(why) => return refuse(why),
+    };
+    let user = session.user_id();
+    let Some(slot) = slot::get(&mut conn, room.id, form.slot).await? else {
+        return refuse("That is not your slot.");
+    };
+    if let Some(why) = chat_refusal(user, &slot, room.slot_auth, &text) {
+        return refuse(why);
+    }
+
+    let Some(queued) =
+        command::enqueue_chat(&mut conn, room.id, user, slot.slot_number, text).await?
+    else {
+        return refuse("You are sending messages too quickly. Wait a few seconds.");
+    };
+    // Released before the wait, which can last seconds.
+    drop(conn);
+
+    Ok(
+        match commands::wait_for(pool, waiters.inner(), queued).await {
+            Some(row) => chat_answer(&row),
+            None => said(false, true, Vec::new()),
+        },
+    )
 }
 
 /// A streamed, gzipped journal with a filename attached.
@@ -829,22 +997,16 @@ fn batch(
     for (line, &at) in replay.lines.iter().zip(&replay.offsets) {
         let parsed = serde_json::from_str::<serde_json::Value>(line)
             .unwrap_or_else(|_| serde_json::json!({ "type": "unreadable", "raw": line }));
-        let public = is_public(&parsed);
 
         // Pushed together, in the arm that decides, so the two lists cannot come out of step. A
         // record and the offset it begins at are one fact split across two arrays, and the array
         // is what keeps the offset OUT of the record: an event is pahoa's object, and a field of
         // Puna's own added to it is a name that could collide with theirs at any release.
-        match visibility {
-            Visibility::Everything => {
-                events.push(as_seen(parsed, visibility));
-                starts.push(at);
-            }
-            Visibility::Feed if public => {
-                events.push(as_seen(parsed, visibility));
-                starts.push(at);
-            }
-            Visibility::Feed => withheld += 1,
+        if visibility.admits(&parsed) {
+            events.push(as_seen(parsed, visibility));
+            starts.push(at);
+        } else {
+            withheld += 1;
         }
     }
 
@@ -939,6 +1101,141 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&frame).expect("valid JSON");
         assert_eq!(parsed["withheld"], private.len());
         assert!(parsed["events"].as_array().expect("events").is_empty());
+    }
+
+    /// The chat tier is the feed tier plus three kinds and nothing else. The bulk narrowing still
+    /// applies: who ordered a release is no more a participant's business than the audience's.
+    #[test]
+    fn the_chat_tier_adds_chat_and_presence_and_nothing_else() {
+        let frame_for = |lines: Vec<String>| -> serde_json::Value {
+            serde_json::from_str(&batch(
+                "replay",
+                &journal::Replay::of(lines),
+                1,
+                None,
+                Visibility::Chat,
+            ))
+            .expect("valid JSON")
+        };
+
+        let shown: Vec<String> = PUBLIC_KINDS
+            .iter()
+            .chain(CHAT_KINDS.iter())
+            .map(|k| line(k))
+            .collect();
+        let count = shown.len();
+        let frame = frame_for(shown);
+        assert_eq!(frame["events"].as_array().expect("events").len(), count);
+        assert!(frame.get("withheld").is_none());
+
+        let hidden: Vec<String> = [
+            "admin",
+            "cheat",
+            "hints",
+            "tags_changed",
+            "started",
+            "stopped",
+            "option_changed",
+            "slot_password_changed",
+            "options",
+            "something_pahoa_added_later",
+        ]
+        .iter()
+        .map(|k| line(k))
+        .chain([r#"{"at":1.0}"#.to_string(), "not json".to_string()])
+        .collect();
+        let count = hidden.len();
+        let frame = frame_for(hidden);
+        assert!(frame["events"].as_array().expect("events").is_empty());
+        assert_eq!(frame["withheld"], count);
+
+        let frame = frame_for(vec![bulk("release")]);
+        assert!(frame["events"][0].get("trigger").is_none());
+    }
+
+    /// Ownership alone is not enough, and neither staff gate can be walked around from here.
+    #[tokio::test]
+    async fn a_slot_speaks_only_for_its_holder_and_only_while_staff_allow_it() {
+        crate::testdb::with_db(|pool| async move {
+            let mut conn = pool.get().await.expect("connection");
+            let generation = crate::testdb::insert_generation(&mut conn).await;
+            let room =
+                crate::testdb::insert_room(&mut conn, generation, "running", "per_slot").await;
+            crate::testdb::insert_slot(&mut conn, room, 1, Some("secret")).await;
+            let mut slot = slot::get(&mut conn, room, 1)
+                .await
+                .expect("get")
+                .expect("slot 1");
+            let mine = 100;
+            slot.owner_id = Some(mine);
+
+            use room::SlotAuth::{None as Open, PerSlot};
+            assert_eq!(chat_refusal(mine, &slot, PerSlot, "hi"), None);
+            assert_eq!(chat_refusal(mine, &slot, PerSlot, "!release"), None);
+            assert!(chat_refusal(mine + 1, &slot, PerSlot, "hi").is_some());
+
+            slot.password_hidden = true;
+            assert_eq!(chat_refusal(mine, &slot, PerSlot, "hi"), None);
+            assert!(chat_refusal(mine, &slot, PerSlot, "!release").is_some());
+            // A flag left over from another mode withholds nothing.
+            assert_eq!(chat_refusal(mine, &slot, Open, "!release"), None);
+
+            slot.locked_at = Some(chrono::Utc::now());
+            assert!(chat_refusal(mine, &slot, Open, "hi").is_some());
+
+            slot.locked_at = None;
+            slot.owner_id = None;
+            assert!(chat_refusal(mine, &slot, Open, "hi").is_some());
+        })
+        .await;
+    }
+
+    /// A failure's own text can name the room's address, so it is not repeated to the sender. What
+    /// the room said, and that it is not running, are.
+    #[test]
+    fn a_failed_line_never_repeats_the_transport_error() {
+        let row =
+            |state: &str, result: Option<command::CommandOutput>, error: Option<&str>| CommandRow {
+                id: puna_core::ids::CommandId::new(),
+                room_id: puna_core::ids::RoomId::new(),
+                requested_by: 100,
+                requested_role: None,
+                command: command::RoomCommand::Chat {
+                    slot: 1,
+                    text: "hi".into(),
+                },
+                state: state.into(),
+                result,
+                error: error.map(str::to_string),
+                requested_at: chrono::Utc::now(),
+                finished_at: None,
+            };
+
+        let failed = chat_answer(&row(
+            "failed",
+            None,
+            Some("could not resolve mw-abc.ns.svc"),
+        ));
+        assert!(!failed.0.to_string().contains("mw-abc"));
+        assert_eq!(failed.0["ok"], false);
+
+        let rejected = chat_answer(&row("rejected", None, Some("this room is not running")));
+        assert_eq!(rejected.0["lines"][0], "this room is not running");
+
+        let spoken = chat_answer(&row(
+            "ok",
+            Some(command::CommandOutput {
+                ok: true,
+                ..Default::default()
+            }),
+            None,
+        ));
+        assert_eq!(spoken.0["ok"], true);
+        assert!(spoken.0["lines"].as_array().expect("lines").is_empty());
+
+        let refused = chat_answer(&row("ok", Some(Default::default()), None));
+        assert_eq!(refused.0["ok"], false);
+        assert_eq!(refused.0["lines"].as_array().expect("lines").len(), 1);
     }
 
     fn bulk(kind: &str) -> String {
@@ -1237,9 +1534,9 @@ mod tests {
     fn an_organizer_reads_everything_and_the_room_decides_for_everybody_else() {
         use room::JournalPolicy as P;
 
-        for policy in [P::Disabled, P::Feed, P::Full] {
+        for policy in [P::Disabled, P::Feed, P::Chat, P::Full] {
             assert_eq!(
-                visibility_for(Some(RoomRole::Organizer), policy),
+                visibility_for(Some(RoomRole::Organizer), false, policy),
                 Some(Visibility::Everything),
                 "an organizer is bound by {}; the policy names the tier BELOW them",
                 policy.as_sql()
@@ -1248,9 +1545,19 @@ mod tests {
 
         // Everybody else, including a helper, takes the room's answer.
         for role in [Some(RoomRole::Helper), None] {
-            assert_eq!(visibility_for(role, P::Disabled), None);
-            assert_eq!(visibility_for(role, P::Feed), Some(Visibility::Feed));
-            assert_eq!(visibility_for(role, P::Full), Some(Visibility::Everything));
+            for owns in [true, false] {
+                let seen = |policy| visibility_for(role, owns, policy);
+                assert_eq!(seen(P::Disabled), None);
+                assert_eq!(seen(P::Feed), Some(Visibility::Feed));
+                assert_eq!(seen(P::Full), Some(Visibility::Everything));
+                // The one policy that asks whether the viewer is a participant.
+                let expected = if role.is_some() || owns {
+                    Visibility::Chat
+                } else {
+                    Visibility::Feed
+                };
+                assert_eq!(seen(P::Chat), Some(expected));
+            }
         }
     }
 
@@ -1264,36 +1571,93 @@ mod tests {
     #[test]
     fn a_disabled_journal_refuses_rather_than_narrowing() {
         assert_eq!(
-            visibility_for(None, room::JournalPolicy::Disabled),
+            visibility_for(None, true, room::JournalPolicy::Disabled),
             None,
             "a disabled journal must refuse; a narrower feed is not a refusal"
         );
         assert_eq!(
-            visibility_for(Some(RoomRole::Helper), room::JournalPolicy::Disabled),
+            visibility_for(Some(RoomRole::Helper), true, room::JournalPolicy::Disabled),
             None
         );
     }
 
     /// Render the feed page for one viewer.
     ///
-    /// `everything` is the one flag both the download link and the gameplay filter hang off, held
-    /// together here as they are in the handler: they are the same question asked of the same
-    /// `Visibility`, and rendering them from one argument is what stops a test proving a property
-    /// of a combination the route cannot produce.
+    /// Everything that depends on `Visibility` is derived from the one argument, as it is in the
+    /// handler, which is what stops a test proving a property of a combination the route cannot
+    /// produce.
     fn page_html(room: &room::Room, everything: bool, my_slots: &str) -> String {
+        let visibility = if everything {
+            Visibility::Everything
+        } else {
+            Visibility::Feed
+        };
+        page_at(room, visibility, my_slots, &[])
+    }
+
+    fn page_at(
+        room: &room::Room,
+        visibility: Visibility,
+        my_slots: &str,
+        speaks_as: &[(i32, &str)],
+    ) -> String {
         use askama::Template;
 
         JournalTemplate {
             base: crate::tpl::TplContext::new(&Session::default()),
             room: room.clone(),
             size: Some(1024 * 1024),
-            may_download: everything,
-            sees_everything: everything,
+            may_download: visibility == Visibility::Everything,
+            sees_more_than_gameplay: visibility != Visibility::Feed,
+            scope: visibility.scope(),
             gameplay_kinds: PUBLIC_KINDS.join(" "),
             my_slots: my_slots.into(),
+            chat_slots: speaks_as
+                .iter()
+                .map(|(slot_number, name)| slot::OwnedSlot {
+                    slot_number: *slot_number,
+                    player_name: name.to_string(),
+                })
+                .collect(),
+            max_chat: command::MAX_CHAT_CHARS,
         }
         .render()
         .expect("renders")
+    }
+
+    /// One slot is a name, several are a choice, none is no input at all.
+    ///
+    /// The page's oldest rule is asserted over the fullest version of it: the form posts to the
+    /// feed's id, never the room's.
+    #[test]
+    fn the_chat_input_offers_exactly_the_slots_a_viewer_holds() {
+        let room = crate::routes::rooms::tests::a_room();
+
+        let none = page_at(&room, Visibility::Chat, "", &[]);
+        assert!(!none.contains("journal-chat"));
+        assert!(!none.contains("/static/chat.js"));
+        // Chat is more than gameplay, so this viewer has something for that filter to hide.
+        assert!(none.contains("journal-filter-gameplay"));
+        assert!(!none.contains("/download"));
+        assert!(none.contains(r#"data-scope="gameplay and chat""#));
+
+        let one = page_at(&room, Visibility::Chat, "3", &[(3, "Lemur <b>")]);
+        assert!(one.contains(r#"<input type="hidden" name="slot" value="3">"#));
+        assert!(!one.contains(r#"<select name="slot""#));
+        assert!(one.contains("Lemur") && !one.contains("<b>"), "unescaped");
+
+        let many = page_at(
+            &room,
+            Visibility::Chat,
+            "3 11",
+            &[(3, "Lemur"), (11, "Moss")],
+        );
+        assert!(many.contains(r#"<select name="slot""#));
+        assert!(many.contains(r#"<option value="3">Lemur</option>"#));
+        assert!(many.contains(r#"<option value="11">Moss</option>"#));
+        assert!(many.contains(&format!(r#"action="/journal/{}/chat""#, room.journal_id)));
+        assert!(!many.contains(&room.id.to_string()));
+        assert!(many.contains(r#"id="journal-chat""#));
     }
 
     /// **The page offers the file exactly where the socket is not filtering.**

@@ -55,6 +55,19 @@ pub enum RoomCommand {
     Say {
         text: String,
     },
+    /// Say a line **as a slot**, exactly as a client holding it would: broadcast under the slot's
+    /// name, and run if it is a `!` command. Private replies come back in the output.
+    ///
+    /// The one command a player issues rather than staff, so [`Self::required_role`] has no tier
+    /// for it and the route that queues it checks who holds the slot.
+    ///
+    /// **Its own verb rather than a `slot` on [`Self::Say`].** A room that does not know this one
+    /// answers `400`; a room that did not know the field would ignore it and broadcast a player's
+    /// words as `[Server]`.
+    Chat {
+        slot: i32,
+        text: String,
+    },
     Countdown {
         seconds: i64,
     },
@@ -303,6 +316,7 @@ impl RoomCommand {
         match self {
             Self::Status => "status",
             Self::Say { .. } => "say",
+            Self::Chat { .. } => "chat",
             Self::Countdown { .. } => "countdown",
             Self::Release { .. } => "release",
             Self::Collect { .. } => "collect",
@@ -346,8 +360,13 @@ impl RoomCommand {
     /// acts on one slot's game; `option` changes the rules the whole room plays by, and (unlike
     /// everything else on this list) it **persists into the save**, so it outlives the person who
     /// set it.
-    pub fn required_role(&self) -> RoomRole {
-        match self {
+    ///
+    /// **`None` means no staff role authorizes it at all**, not that everybody may: `chat` speaks
+    /// in a player's name, which belongs to whoever holds the slot. Ask through
+    /// [`Self::permitted_to`], since `Option`'s own ordering would read `None` as the lowest bar.
+    pub fn required_role(&self) -> Option<RoomRole> {
+        Some(match self {
+            Self::Chat { .. } => return None,
             // Reads and speech. Nothing here changes a player's game.
             Self::Status | Self::Say { .. } | Self::Countdown { .. } => RoomRole::Helper,
             // `hint` costs the slot's points, and is still a helper's: that is the support action
@@ -395,7 +414,12 @@ impl RoomCommand {
             },
             // See the note above: the room's own rules, and they persist.
             Self::SetOption { .. } => RoomRole::Organizer,
-        }
+        })
+    }
+
+    /// Whether holding `role` is enough to run this.
+    pub fn permitted_to(&self, role: RoomRole) -> bool {
+        self.required_role().is_some_and(|needed| role >= needed)
     }
 
     /// The slot this acts on, where it acts on one.
@@ -410,7 +434,8 @@ impl RoomCommand {
             Self::Status | Self::Say { .. } | Self::Countdown { .. } | Self::SetOption { .. } => {
                 None
             }
-            Self::Release { slot }
+            Self::Chat { slot, .. }
+            | Self::Release { slot }
             | Self::Collect { slot }
             | Self::SendItem { slot, .. }
             | Self::SendMultiple { slot, .. }
@@ -487,7 +512,7 @@ impl Disposition {
 mod tests {
     use super::*;
 
-    /// **pahoa's sixteen verbs, each beside the JSON pahoa's own parser reads.**
+    /// **pahoa's seventeen verbs, each beside the JSON pahoa's own parser reads.**
     ///
     /// One list rather than two, because the previous shape (a list of commands here and a series
     /// of indexed assertions below) meant a command could be added to the set and quietly not
@@ -503,6 +528,13 @@ mod tests {
             (
                 RoomCommand::Say { text: "hi".into() },
                 json!({"command": "say", "text": "hi"}),
+            ),
+            (
+                RoomCommand::Chat {
+                    slot: 3,
+                    text: "hi".into(),
+                },
+                json!({"command": "chat", "slot": 3, "text": "hi"}),
             ),
             (
                 RoomCommand::Countdown { seconds: 10 },
@@ -621,12 +653,12 @@ mod tests {
     fn a_room_wide_filter_is_an_organizers_and_a_slots_is_not() {
         assert_eq!(
             RoomCommand::ApplyFilters { slot: None }.required_role(),
-            RoomRole::Organizer,
+            Some(RoomRole::Organizer),
             "the room's filter changes every player's experience and persists into the save"
         );
         assert_eq!(
             RoomCommand::ApplyFilters { slot: Some(3) }.required_role(),
-            RoomRole::Helper,
+            Some(RoomRole::Helper),
             "one slot's traffic is moderation, the same argument as `lock`"
         );
         assert_eq!(
@@ -737,7 +769,7 @@ mod tests {
         );
     }
 
-    /// **pahoa's set is sixteen verbs, and the count is asserted so a new one cannot arrive
+    /// **pahoa's set is seventeen verbs, and the count is asserted so a new one cannot arrive
     /// untested.**
     ///
     /// The list above is hand-written, so a variant added to the enum and not to it would simply
@@ -745,13 +777,14 @@ mod tests {
     /// by omission rather than by error. Naming them individually is what makes the diff say which
     /// one appeared.
     #[test]
-    fn the_pahoa_command_set_is_the_sixteen_verbs_it_shipped() {
+    fn the_pahoa_command_set_is_the_seventeen_verbs_it_shipped() {
         let names: Vec<&str> = every_command().iter().map(|c| c.name()).collect();
         assert_eq!(
             names,
             [
                 "status",
                 "say",
+                "chat",
                 "countdown",
                 "release",
                 "collect",
@@ -845,17 +878,51 @@ mod tests {
                 .into_iter()
                 .find(|c| c.name() == name)
                 .unwrap_or_else(|| panic!("{name} is no longer a command"));
-            assert_eq!(command.required_role(), expected, "{name} changed tier");
+            assert_eq!(
+                command.required_role(),
+                Some(expected),
+                "{name} changed tier"
+            );
         }
 
         // The ladder is `Ord`, so every check is `role >= required`: an organizer may do
-        // everything a helper may.
+        // everything a helper may. All but speaking as somebody else's slot, which no role permits.
         assert!(Organizer >= Helper);
-        assert!(
-            every_command_including_punas()
-                .iter()
-                .all(|c| Organizer >= c.required_role())
-        );
+        let refused: Vec<&str> = every_command_including_punas()
+            .iter()
+            .filter(|c| !c.permitted_to(Organizer))
+            .map(|c| c.name())
+            .collect();
+        assert_eq!(refused, ["chat"]);
+    }
+
+    /// What a chat line is refused for, and the one refusal that is a security property.
+    ///
+    /// `!admin login <password>` must be stopped **before** the queue, which stores what it is
+    /// given. The quoted spellings are there because the room word-splits like a shell.
+    #[test]
+    fn an_admin_command_never_reaches_the_queue() {
+        for line in [
+            "!admin login hunter2",
+            "  !admin login hunter2",
+            "!ADMIN /release x",
+            "!admin",
+            "\"!admin\" login hunter2",
+            "!'adm'in login hunter2",
+            "\\!admin login hunter2",
+        ] {
+            assert!(chat_line(line).is_err(), "{line:?} was accepted");
+        }
+        for line in ["hello", "!hint Lamp", "!administrator", "ask !admin nicely"] {
+            assert_eq!(chat_line(line), Ok(line.to_string()));
+        }
+        assert_eq!(chat_line("  hi  "), Ok("hi".into()));
+        assert!(chat_line("   ").is_err());
+        assert!(chat_line("a\nb").is_err(), "one line, not two");
+        assert!(chat_line(&"x".repeat(MAX_CHAT_CHARS)).is_ok());
+        assert!(chat_line(&"x".repeat(MAX_CHAT_CHARS + 1)).is_err());
+        // Characters, not bytes, so the limit does not depend on the alphabet.
+        assert!(chat_line(&"é".repeat(MAX_CHAT_CHARS)).is_ok());
     }
 
     /// Every command, pahoa's and Puna's own, for the tier and target tables.
@@ -880,7 +947,7 @@ mod tests {
     fn a_helper_runs_every_command_except_the_one_that_configures_the_room() {
         let withheld: Vec<&str> = every_command_including_punas()
             .iter()
-            .filter(|c| c.required_role() > RoomRole::Helper)
+            .filter(|c| c.required_role().is_some_and(|r| r > RoomRole::Helper))
             .map(|c| c.name())
             .collect();
 
@@ -974,7 +1041,8 @@ pub struct CommandRow {
     pub id: CommandId,
     pub room_id: RoomId,
     pub requested_by: i64,
-    pub requested_role: RoomRole,
+    /// The staff role that authorized it. `None` for a command authorized by holding the slot.
+    pub requested_role: Option<RoomRole>,
     pub command: RoomCommand,
     pub state: String,
     pub result: Option<CommandOutput>,
@@ -998,8 +1066,8 @@ struct RawRow {
     room_id: RoomId,
     #[diesel(sql_type = BigInt)]
     requested_by: i64,
-    #[diesel(sql_type = Text)]
-    requested_role: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    requested_role: Option<String>,
     #[diesel(sql_type = Jsonb)]
     command: serde_json::Value,
     #[diesel(sql_type = Text)]
@@ -1024,7 +1092,11 @@ fn hydrate(raw: RawRow) -> Option<CommandRow> {
         id: raw.id,
         room_id: raw.room_id,
         requested_by: raw.requested_by,
-        requested_role: RoomRole::parse(&raw.requested_role)?,
+        // An absent role is an answer; one this build cannot read still drops the row.
+        requested_role: match raw.requested_role {
+            Some(role) => Some(RoomRole::parse(&role)?),
+            None => None,
+        },
         command: serde_json::from_value(raw.command).ok()?,
         state: raw.state,
         result: raw.result.and_then(|r| serde_json::from_value(r).ok()),
@@ -1046,10 +1118,11 @@ pub async fn enqueue(
     conn: &mut AsyncPgConnection,
     room: RoomId,
     requested_by: i64,
-    requested_role: RoomRole,
+    requested_role: impl Into<Option<RoomRole>>,
     command: &RoomCommand,
 ) -> Result<CommandId, diesel::result::Error> {
     let id = CommandId::new();
+    let requested_role = requested_role.into().map(RoomRole::as_sql);
     let body = serde_json::to_value(command).map_err(|e| {
         diesel::result::Error::SerializationError(Box::new(std::io::Error::other(e.to_string())))
     })?;
@@ -1064,7 +1137,7 @@ pub async fn enqueue(
             .bind::<SqlUuid, _>(id)
             .bind::<SqlUuid, _>(room)
             .bind::<BigInt, _>(requested_by)
-            .bind::<Text, _>(requested_role.as_sql())
+            .bind::<Nullable<Text>, _>(requested_role)
             .bind::<Jsonb, _>(body)
             .execute(conn)
             .await?;
@@ -1082,6 +1155,94 @@ pub async fn enqueue(
     .await?;
 
     Ok(id)
+}
+
+/// The longest line the feed's chat input will send, in characters.
+pub const MAX_CHAT_CHARS: usize = 500;
+
+/// How many lines one person may send one room within [`CHAT_WINDOW_SECS`].
+///
+/// The queue is fleet-wide and drained in order, so this is what keeps one person with a script
+/// from standing in front of everybody's console.
+pub const CHAT_BURST: i64 = 5;
+pub const CHAT_WINDOW_SECS: f64 = 10.0;
+
+/// A chat line fit to queue, trimmed, or the sentence saying why not.
+pub fn chat_line(raw: &str) -> Result<String, &'static str> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("Say what?");
+    }
+    if text.chars().count() > MAX_CHAT_CHARS {
+        return Err("That message is too long.");
+    }
+    if text.chars().any(char::is_control) {
+        return Err("That message contains characters clients cannot display.");
+    }
+    // `!admin` carries the server password, and the queue stores what it is given. Quotes and
+    // backslashes are dropped first because the room splits words the way a shell does.
+    let verb: String = text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+        .collect();
+    if verb.eq_ignore_ascii_case("!admin") {
+        return Err("!admin cannot be used from here.");
+    }
+    Ok(text.to_string())
+}
+
+/// Queue one chat line, unless this person is sending too quickly. `None` is that refusal.
+///
+/// The user row is locked across the count and the insert, so requests sent at once cannot all be
+/// counted before any of them has landed.
+pub async fn enqueue_chat(
+    conn: &mut AsyncPgConnection,
+    room: RoomId,
+    user: i64,
+    slot: i32,
+    text: String,
+) -> Result<Option<CommandId>, diesel::result::Error> {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = BigInt)]
+        recent: i64,
+    }
+
+    conn.transaction::<_, diesel::result::Error, _>(|conn| {
+        async move {
+            diesel::sql_query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+                .bind::<BigInt, _>(user)
+                .execute(conn)
+                .await?;
+
+            let counted: Vec<Count> = diesel::sql_query(
+                "SELECT count(*) AS recent FROM room_commands
+                  WHERE room_id = $1 AND requested_by = $2
+                    AND command->>'command' = 'chat'
+                    AND requested_at > clock_timestamp() - make_interval(secs => $3)",
+            )
+            .bind::<SqlUuid, _>(room)
+            .bind::<BigInt, _>(user)
+            .bind::<diesel::sql_types::Double, _>(CHAT_WINDOW_SECS)
+            .load(conn)
+            .await?;
+            if counted
+                .into_iter()
+                .next()
+                .is_some_and(|c| c.recent >= CHAT_BURST)
+            {
+                return Ok(None);
+            }
+
+            let command = RoomCommand::Chat { slot, text };
+            enqueue(conn, room, user, None, &command).await.map(Some)
+        }
+        .scope_boxed()
+    })
+    .await
 }
 
 /// Take the oldest pending command, if one is free.
@@ -1162,6 +1323,9 @@ pub async fn get(
 }
 
 /// One room's recent commands, newest first: the console's history pane.
+///
+/// Without `chat`, which is players talking rather than staff acting. It would push every real
+/// command off the pane, and its output holds replies meant for the player alone.
 pub async fn recent(
     conn: &mut AsyncPgConnection,
     room: RoomId,
@@ -1169,7 +1333,8 @@ pub async fn recent(
 ) -> Result<Vec<CommandRow>, diesel::result::Error> {
     let rows: Vec<RawRow> = diesel::sql_query(format!(
         "SELECT {COLUMNS} FROM room_commands
-          WHERE room_id = $1 ORDER BY requested_at DESC LIMIT $2"
+          WHERE room_id = $1 AND command->>'command' <> 'chat'
+          ORDER BY requested_at DESC LIMIT $2"
     ))
     .bind::<SqlUuid, _>(room)
     .bind::<BigInt, _>(limit)

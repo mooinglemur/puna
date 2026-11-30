@@ -136,10 +136,9 @@ async fn creating_a_room_populates_slots_membership_and_credentials() {
         // Not a race, so the permissive defaults.
         assert_eq!(stored.spoiler_policy, SpoilerPolicy::Staff);
         assert_eq!(stored.tracker_policy, TrackerPolicy::Link);
-        // **Open, where the other two are not.** Those guard what the seed knows and a player has
-        // not earned; this guards what the room's own participants said to each other, and the
-        // feed link reaches exactly as far as the room link does.
-        assert_eq!(stored.journal_policy, JournalPolicy::Full);
+        // The conversation goes to the room's own participants, and the feed link alone gets
+        // gameplay.
+        assert_eq!(stored.journal_policy, JournalPolicy::Chat);
     })
     .await;
 }
@@ -170,11 +169,9 @@ async fn a_race_seed_defaults_to_the_closed_policies() {
         // four settings including `never`.
         assert_eq!(stored.spoiler_policy, SpoilerPolicy::Staff);
         assert_eq!(stored.tracker_policy, TrackerPolicy::Members);
-        // **Not `Disabled`, and the difference matters.** A race's history is a live scoreboard of
-        // who found what, in order, so the chat and hints come out; the item feed stays, because
-        // it is the same information the room already broadcasts to every unfiltered client and a
-        // racer's own client is showing it to them anyway.
-        assert_eq!(stored.journal_policy, JournalPolicy::Feed);
+        // The same as any other room. Everything `chat` adds is already broadcast to every
+        // unfiltered client, and a race's tracker policy keeps non-participants off the feed.
+        assert_eq!(stored.journal_policy, JournalPolicy::Chat);
     })
     .await;
 }
@@ -202,6 +199,7 @@ async fn changing_the_journal_policy_changes_nothing_about_the_room() {
         for policy in [
             JournalPolicy::Disabled,
             JournalPolicy::Feed,
+            JournalPolicy::Chat,
             JournalPolicy::Full,
         ] {
             room::set_journal_policy(&mut conn, id, policy)

@@ -714,7 +714,7 @@ async fn run_inner(
 
     // **The one place the tier is checked.** The route's own guard is only the floor for reaching
     // the console; this is what separates a helper from an organizer.
-    if access.role() < command.required_role() {
+    if !command.permitted_to(access.role()) {
         return Err(forbidden(
             "that command needs an organizer, and you are a helper here",
         ));
@@ -1399,7 +1399,7 @@ mod tests {
     fn the_console_offers_option_to_organizers_and_everything_else_to_helpers() {
         let organizer_only: Vec<&str> = MENU
             .iter()
-            .filter(|kind| build(&filled(kind)).unwrap().required_role() > RoomRole::Helper)
+            .filter(|kind| !build(&filled(kind)).unwrap().permitted_to(RoomRole::Helper))
             .copied()
             .collect();
 

@@ -1330,16 +1330,17 @@
   //
   // It is still said, because a reader is owed the knowledge that they are looking at part of a
   // history rather than all of it, and it is said as **what this feed is** rather than as what is
-  // missing from it. "(items and links only)" has similar phrasing as the room's own setting,
-  // so a reader who goes looking for why sees the words they were shown; a count would describe
-  // whatever happened to be fetched rather than anything about the room.
+  // missing from it. The words are the server's, which is what knows the tier, and they match the
+  // room's own setting so a reader who goes looking for why sees what they were shown; a count would
+  // describe whatever happened to be fetched rather than anything about the room.
   var live = false;
   var filtered = false;
+  var scope = status.dataset.scope || "";
 
   function sayLive() {
     linkUp(
-      filtered
-        ? "Live: following this room's feed (gameplay only)."
+      filtered && scope
+        ? "Live: following this room's feed (" + scope + ")."
         : "Live: following this room's feed."
     );
   }

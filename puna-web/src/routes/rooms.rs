@@ -1042,7 +1042,7 @@ async fn show(
     // opinion about the policy: a page that reimplemented this would be one edit away from
     // offering a link the socket refuses, which is the failure mode a link is worst at reporting.
     let can_see_journal = can_see_tracker
-        && crate::routes::journal::visibility_for(role, room.journal_policy).is_some();
+        && crate::routes::journal::visibility_for(role, owns_a_slot, room.journal_policy).is_some();
 
     // Who is playing, for anybody entitled to the roster. Same tier as the `players` spoiler
     // policy: the room's staff, or somebody who holds a slot in it, the people the roster is

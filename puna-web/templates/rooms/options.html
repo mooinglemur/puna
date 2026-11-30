@@ -50,11 +50,15 @@ shared stop working, and the feed goes with it: it is reachable only where the t
 <span class="label">Feed</span>
 <div class="choices">
 <label><input type="radio" name="journal_policy" value="full"{% if room.journal_policy == puna_core::model::room::JournalPolicy::Full +%} checked{% endif %}> Open</label>
+<label><input type="radio" name="journal_policy" value="chat"{% if room.journal_policy == puna_core::model::room::JournalPolicy::Chat +%} checked{% endif %}> Gameplay and chat</label>
 <label><input type="radio" name="journal_policy" value="feed"{% if room.journal_policy == puna_core::model::room::JournalPolicy::Feed +%} checked{% endif %}> Gameplay only</label>
 <label><input type="radio" name="journal_policy" value="disabled"{% if room.journal_policy == puna_core::model::room::JournalPolicy::Disabled +%} checked{% endif %}> Closed</label>
 <p class="hint" data-for="full">Anyone who can open the feed reads the whole history (chat, hints,
 admin actions, joins and parts) and can download the raw file. <strong>This applies to everything
-already written</strong>, not only to what happens next.</p>
+already written</strong>, not only to what happens next. Slot owners can chat from the feed page.</p>
+<p class="hint" data-for="chat">The feed shows what happened in the games, and participants also see
+chat, joins and parts, <strong>including what is already written</strong>. Slot owners can chat from
+the feed page as any of their slots. Anyone else who can open the feed gets gameplay only.</p>
 <p class="hint" data-for="feed">The feed shows what happened in the games: item movements, Link
 events, goals, and worlds released or collected, without saying who ordered a release. Chat,
 hints and everything else stays with the organizers, who can always see it all and download the raw

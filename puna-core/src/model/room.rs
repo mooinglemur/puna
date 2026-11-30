@@ -269,7 +269,7 @@ impl PrimaryPort {
 /// answer is right for every room.
 ///
 /// **An organizer reads everything regardless.** This names what the tier below them gets, which is
-/// why the variants are ordered from least to most and why the enum is not `Ord`: they are three
+/// why the variants are ordered from least to most and why the enum is not `Ord`: they are
 /// answers to one question rather than rungs somebody climbs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalPolicy {
@@ -280,16 +280,29 @@ pub enum JournalPolicy {
     /// history is incomplete without saying what is in it. No download: the file is where the
     /// withheld records are, so handing it over would make the filter decorative.
     Feed,
-    /// The history as pahoa wrote it, and the download with it. What an ordinary room gets, on the
-    /// grounds that whoever holds the feed link already holds the room link.
+    /// `Feed`, and for the room's **participants** chat, connects and disconnects as well. The one
+    /// policy whose answer depends on who is asking: a feed link reaches an audience the organizers
+    /// did not choose, and the conversation is the participants' own. No download. What a new room
+    /// gets.
+    Chat,
+    /// The history as pahoa wrote it, and the download with it, for whoever holds the feed link.
     Full,
 }
 
 impl JournalPolicy {
+    /// Whether somebody holding a slot may speak from the feed page.
+    ///
+    /// Asked of the policy rather than of what a viewer can read: an organizer reads chat on every
+    /// room, and a `feed` room has not opted into being talked to from here.
+    pub fn allows_chat(self) -> bool {
+        matches!(self, Self::Chat | Self::Full)
+    }
+
     pub fn as_sql(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
             Self::Feed => "feed",
+            Self::Chat => "chat",
             Self::Full => "full",
         }
     }
@@ -298,6 +311,7 @@ impl JournalPolicy {
         match raw {
             "disabled" => Some(Self::Disabled),
             "feed" => Some(Self::Feed),
+            "chat" => Some(Self::Chat),
             "full" => Some(Self::Full),
             _ => None,
         }
@@ -532,14 +546,9 @@ pub struct NewRoom {
     /// A remote-admin password for pahoa's `!admin login`. `None` sets none, which is the
     /// ordinary case: Puna's console drives a room over the bearer-token admin API instead.
     pub server_password: Option<String>,
-    /// `None` defaults from `race_mode` as well: `feed` for a race, `full` otherwise.
-    ///
-    /// **Open by default, unlike the two above**, and deliberately so. Those guard information the
-    /// seed holds and a player has not earned yet; this guards a record of things the room's own
-    /// participants said and did in front of each other. The feed link is rendered on the room page
-    /// to everyone the tracker is, so in practice the people holding it are the people holding the
-    /// room link, and withholding the history from them by default protects nobody while making
-    /// the ordinary case need a setting change.
+    /// `None` is [`JournalPolicy::Chat`], race or not: participants read and write chat, and anybody
+    /// else holding the link gets gameplay only. A race needs nothing narrower, since a racer's own
+    /// client already shows them everything this adds.
     pub journal_policy: Option<JournalPolicy>,
     pub wants_filtered: bool,
     pub use_embedded_options: bool,
@@ -942,15 +951,7 @@ pub async fn create(
             } else {
                 TrackerPolicy::Link
             });
-            // A race is the case where the history is a live scoreboard rather than a record: it
-            // says who found what and when, in order, which is the one thing a racer must not be
-            // able to read about the field. So a race gets the item feed and nothing else, and an
-            // ordinary room gets the lot.
-            let journal_policy = new.journal_policy.unwrap_or(if race_mode {
-                JournalPolicy::Feed
-            } else {
-                JournalPolicy::Full
-            });
+            let journal_policy = new.journal_policy.unwrap_or(JournalPolicy::Chat);
             let patch_policy = new.patch_policy.unwrap_or(PatchPolicy::Open);
             let primary_port = new
                 .primary_port
