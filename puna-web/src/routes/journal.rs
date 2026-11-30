@@ -1151,6 +1151,14 @@ mod tests {
 
         let frame = frame_for(vec![bulk("release")]);
         assert!(frame["events"][0].get("trigger").is_none());
+
+        // A server announcement is chat with nobody's slot on it. The null is what tells it from a
+        // player whose alias is `[Server]`.
+        let frame = frame_for(vec![
+            r#"{"type":"chat","at":1.0,"team":null,"slot":null,"text":"[Server]: hi"}"#.to_string(),
+        ]);
+        assert_eq!(frame["events"][0]["text"], "[Server]: hi");
+        assert!(frame["events"][0]["slot"].is_null());
     }
 
     /// Ownership alone is not enough, and neither staff gate can be walked around from here.
