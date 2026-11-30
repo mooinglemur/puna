@@ -33,6 +33,32 @@ pub struct GameNames {
     pub locations: BTreeMap<i64, String>,
 }
 
+/// How many names an autocomplete offers: enough to choose from, few enough to stay a list.
+pub const MAX_SUGGESTIONS: usize = 20;
+
+/// The names matching what somebody has typed, best first.
+///
+/// **Prefix matches first**, because somebody typing "Prog" wants the names that start that way
+/// before the ones that merely contain it. Two passes rather than a sort: a game's table runs to
+/// thousands of entries and this walks each at most twice.
+pub fn suggest<'a>(names: impl Iterator<Item = &'a String> + Clone, typed: &str) -> Vec<&'a str> {
+    let typed = typed.trim().to_lowercase();
+    let mut found: Vec<&str> = Vec::new();
+    for prefix in [true, false] {
+        for name in names.clone() {
+            if found.len() >= MAX_SUGGESTIONS {
+                return found;
+            }
+            let lower = name.to_lowercase();
+            let starts = lower.starts_with(&typed);
+            if starts == prefix && (starts || lower.contains(&typed)) {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
 /// Everything the tracker needs from a seed that the live documents do not carry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NameTables {

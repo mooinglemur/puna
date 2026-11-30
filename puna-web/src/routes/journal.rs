@@ -63,8 +63,10 @@ use rocket::serde::json::Json;
 use rocket::{FromForm, Request, Response, Route, State, get, http::Header, post, routes};
 use rocket_ws as ws;
 
+use puna_core::artifact::names;
 use puna_core::model::command::{self, CommandRow};
 use puna_core::model::member::RoomRole;
+use puna_core::model::names::slot_locations;
 use puna_core::model::{room, slot};
 
 use crate::auth::{LoggedInSession, Session};
@@ -73,11 +75,12 @@ use crate::error::{Result, not_found};
 use crate::journal;
 use crate::params::JournalParam;
 use crate::routes::rooms::resolve_role;
+use crate::routes::tracker::{NameCache, names_for};
 use crate::tpl::TplContext;
 use crate::{DataDir, Pool};
 
 pub fn routes() -> Vec<Route> {
-    routes![page, download, feed, chat]
+    routes![page, download, feed, chat, slot_names]
 }
 
 /// How often a follower looks for new records.
@@ -528,6 +531,67 @@ async fn chat(
             None => said(false, true, Vec::new()),
         },
     )
+}
+
+/// What a slot could be hinting at: its game's items, or its own world's locations.
+///
+/// The game is the one the room resolves the command in. Locations are narrowed to the slot's own
+/// world, since the game's table also names those its options left out; a generation with no list
+/// for the slot falls back to that table, and one with no names at all offers nothing.
+async fn hintable(
+    conn: &mut diesel_async::AsyncPgConnection,
+    cache: &NameCache,
+    generation: puna_core::ids::GenerationId,
+    slot: &slot::Slot,
+    kind: &str,
+    typed: &str,
+) -> Result<Option<Vec<String>>> {
+    let games = names_for(conn, cache, generation).await?;
+    let Some(game) = games.get(&slot.game) else {
+        return Ok(Some(Vec::new()));
+    };
+    let found = match kind {
+        "item" => names::suggest(game.items.values(), typed),
+        "location" => match slot_locations(conn, generation, slot.slot_number).await? {
+            Some(ids) => names::suggest(ids.iter().filter_map(|id| game.locations.get(id)), typed),
+            None => names::suggest(game.locations.values(), typed),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(found.into_iter().map(str::to_string).collect()))
+}
+
+/// Names for the chat input's `!hint` and `!hint_location`.
+///
+/// For whoever may speak as the slot, addressed by the feed's id. Every refusal is the same `404`.
+#[get("/journal/<id>/slot/<number>/names?<kind>&<q>")]
+#[allow(clippy::too_many_arguments)]
+async fn slot_names(
+    id: JournalParam,
+    number: i32,
+    kind: &str,
+    q: &str,
+    session: LoggedInSession,
+    pool: &State<Pool>,
+    cache: &State<NameCache>,
+    tag: &crate::http_metrics::RoomTag,
+) -> Result<Json<serde_json::Value>> {
+    let refused = || not_found("no names here");
+
+    let mut conn = pool.get().await?;
+    let (room, _) = readable(&mut conn, session.session(), id, tag).await?;
+    if !room.journal_policy.allows_chat() {
+        return Err(refused());
+    }
+    let slot = slot::get(&mut conn, room.id, number)
+        .await?
+        .filter(|slot| slot.owner_id == Some(session.user_id()))
+        .ok_or_else(refused)?;
+
+    let names = hintable(&mut conn, cache, room.generation_id, &slot, kind, q)
+        .await?
+        .ok_or_else(refused)?;
+    Ok(Json(serde_json::json!({ "names": names })))
 }
 
 /// A streamed, gzipped journal with a filename attached.
@@ -1198,6 +1262,90 @@ mod tests {
         .await;
     }
 
+    /// A slot is offered its own game's items, and of its locations only those its world has.
+    #[tokio::test]
+    async fn hints_are_suggested_from_the_slots_own_game_and_world() {
+        use puna_core::artifact::names::{GameNames, NameTables};
+
+        crate::testdb::with_db(|pool| async move {
+            let mut conn = pool.get().await.expect("connection");
+            let generation = crate::testdb::insert_generation(&mut conn).await;
+            let room = crate::testdb::insert_room(&mut conn, generation, "running", "none").await;
+            for n in [1, 2] {
+                crate::testdb::insert_slot(&mut conn, room, n, None).await;
+            }
+
+            let table = |names: &[(i64, &str)]| {
+                names
+                    .iter()
+                    .map(|(id, name)| (*id, name.to_string()))
+                    .collect()
+            };
+            let tables = NameTables {
+                games: [
+                    (
+                        "A Link to the Past".to_string(),
+                        GameNames {
+                            items: table(&[(1, "Progressive Sword"), (2, "Sword Beam")]),
+                            locations: table(&[(10, "Attic Chest"), (11, "Cellar Chest")]),
+                        },
+                    ),
+                    (
+                        "Another".to_string(),
+                        GameNames {
+                            items: table(&[(1, "Other Sword")]),
+                            locations: table(&[(10, "Other Chest")]),
+                        },
+                    ),
+                ]
+                .into(),
+                slot_locations: [(1, vec![11])].into(),
+                datapackage_bytes: 1,
+            };
+            puna_core::model::names::store(&mut conn, generation, &tables)
+                .await
+                .expect("store");
+
+            let cache = NameCache::default();
+            let one = slot::get(&mut conn, room, 1)
+                .await
+                .expect("get")
+                .expect("1");
+            let two = slot::get(&mut conn, room, 2)
+                .await
+                .expect("get")
+                .expect("2");
+
+            let items = hintable(&mut conn, &cache, generation, &one, "item", "sword")
+                .await
+                .expect("items");
+            // The name that starts that way first, and the one a native datalist would not find.
+            assert_eq!(
+                items,
+                Some(vec!["Sword Beam".into(), "Progressive Sword".into()])
+            );
+
+            let locations = hintable(&mut conn, &cache, generation, &one, "location", "chest")
+                .await
+                .expect("locations");
+            assert_eq!(locations, Some(vec!["Cellar Chest".into()]));
+
+            // No list for this slot: the game's table rather than nothing.
+            let fallback = hintable(&mut conn, &cache, generation, &two, "location", "chest")
+                .await
+                .expect("locations");
+            assert_eq!(fallback.expect("a list").len(), 2);
+
+            assert_eq!(
+                hintable(&mut conn, &cache, generation, &one, "player", "x")
+                    .await
+                    .expect("refused"),
+                None
+            );
+        })
+        .await;
+    }
+
     /// A failure's own text can name the room's address, so it is not repeated to the sender. What
     /// the room said, and that it is not running, are.
     #[test]
@@ -1664,6 +1812,10 @@ mod tests {
         assert!(many.contains(r#"<option value="3">Lemur</option>"#));
         assert!(many.contains(r#"<option value="11">Moss</option>"#));
         assert!(many.contains(&format!(r#"action="/journal/{}/chat""#, room.journal_id)));
+        assert!(many.contains(&format!(
+            r#"data-slots="/journal/{}/slot/""#,
+            room.journal_id
+        )));
         assert!(!many.contains(&room.id.to_string()));
         assert!(many.contains(r#"id="journal-chat""#));
     }

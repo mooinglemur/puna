@@ -830,6 +830,17 @@ fn the_chat_input_agrees_across_markup_and_script() {
         markup.find("/static/toggles.js").expect("toggles.js")
             < markup.find("/static/chat.js").expect("chat.js")
     );
+
+    let suggest =
+        std::fs::read_to_string(source("static/chat-suggest.js")).expect("chat-suggest.js");
+    let suggest = code_only(&suggest);
+    assert!(markup.contains("/static/chat-suggest.js"));
+    assert!(suggest.contains("getElementById(\"chat-suggestions\")"));
+    assert!(
+        markup.contains("id=\"chat-suggestions\"")
+            && markup.contains("aria-controls=\"chat-suggestions\"")
+    );
+    assert!(suggest.contains("form.dataset.slots") && markup.contains("data-slots="));
 }
 
 /// **The whole-feed walk clears its in-flight flag before asking for the next page.**

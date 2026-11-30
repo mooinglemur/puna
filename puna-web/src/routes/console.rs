@@ -902,10 +902,6 @@ async fn slot_names(
     pool: &State<Pool>,
     cache: &State<crate::routes::tracker::NameCache>,
 ) -> Result<rocket::serde::json::Json<serde_json::Value>> {
-    /// Enough to choose from, few enough that the list stays a list. A datalist the length of a
-    /// game's item table is the same problem as no suggestions at all.
-    const LIMIT: usize = 20;
-
     let mut conn = pool.get().await?;
     let slot = puna_core::model::slot::get(&mut conn, access.room.id, n)
         .await?
@@ -923,29 +919,9 @@ async fn slot_names(
         _ => &names.items,
     });
 
-    let query = q.unwrap_or_default().trim().to_lowercase();
-    let mut matches: Vec<&str> = Vec::new();
-    if let Some(table) = table {
-        // **Prefix matches first**, because somebody typing "Prog" wants the items that start that
-        // way before the ones that merely contain it. Two passes rather than a sort with a key:
-        // the tables run to thousands of entries and this walks each at most twice.
-        for pass in [true, false] {
-            for name in table.values() {
-                if matches.len() >= LIMIT {
-                    break;
-                }
-                let lower = name.to_lowercase();
-                let hit = if pass {
-                    lower.starts_with(&query)
-                } else {
-                    !lower.starts_with(&query) && lower.contains(&query)
-                };
-                if hit {
-                    matches.push(name);
-                }
-            }
-        }
-    }
+    let matches = table
+        .map(|table| puna_core::artifact::names::suggest(table.values(), &q.unwrap_or_default()))
+        .unwrap_or_default();
 
     Ok(rocket::serde::json::Json(serde_json::json!({
         "game": slot.game,

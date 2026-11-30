@@ -173,7 +173,9 @@ is the window chosen above rather than the room's whole history."></span>
 <button type="button" class="chat-dismiss" aria-label="Dismiss">&times;</button>
 <pre id="journal-reply-text"></pre>
 </div>
-<form id="journal-chat" class="feed-chat" method="post" action="/journal/{{ room.journal_id }}/chat" hidden>
+<form id="journal-chat" class="feed-chat" method="post" action="/journal/{{ room.journal_id }}/chat"
+      data-slots="/journal/{{ room.journal_id }}/slot/" hidden>
+<div id="chat-suggestions" class="chat-suggestions" role="listbox" aria-label="Suggestions" hidden></div>
 {% if chat_slots.len() == 1 %}
 <span class="chat-as">{{ chat_slots[0].player_name }}</span>
 <input type="hidden" name="slot" value="{{ chat_slots[0].slot_number }}">
@@ -185,6 +187,7 @@ is the window chosen above rather than the room's whole history."></span>
 </select>
 {% endif %}
 <input type="text" name="text" maxlength="{{ max_chat }}" autocomplete="off" required
+       role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="chat-suggestions"
        aria-label="Message" placeholder="Chat, or a !command">
 <button type="submit">Send</button>
 </form>
@@ -201,5 +204,6 @@ is the window chosen above rather than the room's whole history."></span>
 <script src="/static/journal.js?v={{ base.static_version }}" defer></script>
 {% if !chat_slots.is_empty() %}
 <script src="/static/chat.js?v={{ base.static_version }}" defer></script>
+<script src="/static/chat-suggest.js?v={{ base.static_version }}" defer></script>
 {% endif %}
 {% endblock %}

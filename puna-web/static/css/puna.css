@@ -2219,9 +2219,39 @@ td.prog-go_mode { color: var(--prog-go_mode); }
 
 /* The chat input under the feed, and the room's private replies above it. */
 .feed-chat {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 0.5rem;
+}
+
+/* Upward, over the feed: the input is the last thing on the page. */
+.chat-suggestions {
+  position: absolute;
+  bottom: calc(100% + 0.25rem);
+  left: 0;
+  right: 0;
+  z-index: 40;
+  max-height: min(16rem, 50vh);
+  overflow-x: hidden;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.chat-suggestions [role="option"] {
+  padding: 0.3rem 0.7rem;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.chat-suggestions [role="option"]:hover { background: var(--bg); }
+
+/* A border as well as a ground, so the highlight does not rest on one faint color. */
+.chat-suggestions [aria-selected="true"] {
+  background: var(--bg);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 /* An author `display` beats the UA's rule for the attribute. */
